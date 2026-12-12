@@ -710,7 +710,7 @@ This fork is versioned independently of [upstream](https://github.com/DigitallyR
 1. In `app/build.gradle`, set `versionName` to the new version and increase `versionCode` by one.
 2. Merge that change, then push a matching tag, e.g. `git tag v0.1.0 && git push origin v0.1.0` (or run the **Release** workflow from the Actions tab with the tag as input).
 
-The [Release workflow](.github/workflows/release.yml) builds and signs the APKs and attaches them to a GitHub release. It needs the `SIGNING_KEYSTORE_BASE64`, `SIGNING_STORE_PASSWORD`, `SIGNING_KEY_ALIAS` and `SIGNING_KEY_PASSWORD` repository secrets.
+The [Release workflow](https://github.com/SirLouen/android-ip-camera/blob/main/.github/workflows/release.yml) builds and signs the APKs and attaches them to a GitHub release. It needs the `SIGNING_KEYSTORE_BASE64`, `SIGNING_STORE_PASSWORD`, `SIGNING_KEY_ALIAS` and `SIGNING_KEY_PASSWORD` repository secrets.
 
 </details>
 
