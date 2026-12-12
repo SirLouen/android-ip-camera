@@ -3,6 +3,7 @@
 
 # Ignore Gradle build output directory
 build
+.kotlin
 
 .idea
 
@@ -13,9 +14,14 @@ signing.properties
 app/signing-key.jks
 certificates
 .venv
+fastlane/metadata/android/en-US/images/phoneScreenshots/stylised
 
 # Docker builder caches (see Dockerfile usage)
 .cache
 
+# Rust build output for the OpenTunnel JNI library
+opentunnel-native/target
+
 # local build helpers (machine-specific paths)
 _wsl_*.sh
+.DS_Store

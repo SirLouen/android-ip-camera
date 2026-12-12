@@ -7,67 +7,222 @@ on:
   pull_request:
   workflow_dispatch:
 
+# The Android build only runs when something that is not website assets or
+# store listing images changed. See the `changes` job below.
 jobs:
-  verify-reproducible:
+  changes:
+    name: Check for app changes
     runs-on: ubuntu-latest
+    outputs:
+      app: ${{ steps.diff.outputs.app }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          # The change detection diffs against the pull request base, which is
+          # older than the single commit a shallow clone would fetch.
+          fetch-depth: 0
 
-      - name: Set up Java
-        uses: actions/setup-java@v6.2.0
+      - name: Check whether any app files changed
+        id: diff
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            base=$(git merge-base "$PR_BASE_SHA" "$PR_HEAD_SHA")
+            head="$PR_HEAD_SHA"
+          elif [[ "$EVENT_NAME" == "push" && "$PUSH_BEFORE_SHA" =~ ^[0-9a-f]{40}$ && "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]]; then
+            base="$PUSH_BEFORE_SHA"
+            head="$SHA"
+          else
+            # Manual runs have no base to compare against, so always build.
+            echo "app=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed=$(git diff --name-only "$base" "$head")
+          echo "Changed files:"
+          echo "$changed"
+
+          # Website and store listing assets cannot affect the APK, so they
+          # skip the Android build. The jobs depending on this output still
+          # run and report their required checks as skipped.
+          printf '%s' "$changed" > "$RUNNER_TEMP/changed-files.txt"
+          if grep -qEv \
+            -e '^website/' \
+            -e '^README\.md$' \
+            -e '^screenshot\.webp$' \
+            -e '^fastlane/metadata/android/en-US/images/' \
+            "$RUNNER_TEMP/changed-files.txt"; then
+            echo "app=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "app=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  checks:
+    name: Lint, tests and build warnings
+    needs: changes
+    # Skip the Android build when the change only touches website or store
+    # listing content.
+    if: needs.changes.outputs.app == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - &checkout
+        name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check the Docker builder JDK matches Gradle
+        # gradle/gradle-daemon-jvm.properties is the single source of truth for
+        # the build JDK. The Dockerfile is bumped separately (Dependabot), so
+        # fail fast when the two versions drift apart.
+        run: |
+          set -euo pipefail
+          gradle_jdk="$(sed -n 's/^toolchainVersion=//p' gradle/gradle-daemon-jvm.properties)"
+          docker_jdk="$(sed -nE 's|^FROM .*eclipse-temurin:([0-9]+)-jdk.*$|\1|p' Dockerfile)"
+          if [ -z "$docker_jdk" ]; then
+            echo "::error::Could not read the eclipse-temurin JDK version from Dockerfile."
+            exit 1
+          fi
+          if [ "$docker_jdk" != "$gradle_jdk" ]; then
+            echo "::error::Dockerfile uses JDK ${docker_jdk} but gradle/gradle-daemon-jvm.properties pins ${gradle_jdk:-unknown}."
+            echo "Update Dockerfile and gradle/gradle-daemon-jvm.properties together."
+            exit 1
+          fi
+
+      - &jdk
+        name: Read the JDK version pinned by Gradle
+        id: jdk
+        # Follow toolchainVersion in gradle/gradle-daemon-jvm.properties instead
+        # of hardcoding it, so a JDK bump only edits that file.
+        run: |
+          version="$(sed -n 's/^toolchainVersion=//p' gradle/gradle-daemon-jvm.properties)"
+          echo "jdk_version=${version}" >> "$GITHUB_OUTPUT"
+
+      - &java
+        name: Set up Java
+        uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
-          java-version: 17
+          java-version: ${{ steps.jdk.outputs.jdk_version }}
 
-      - name: Set up Android SDK
+      - &android
+        name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
           packages: 'platform-tools'
 
-      - name: Install SDK components
+      - &sdk
+        name: Install SDK components
         run: |
-          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
 
-      - name: Build release APK (first)
+      - &rust
+        name: Install Rust and the Android targets
+        # rustup installs the channel, profile, and targets from rust-toolchain.toml.
+        run: cargo --version
+
+      - &mirror
+        name: Route Maven Central through Google's mirror
         run: |
-          ./gradlew clean test :app:assembleRelease \
+          # GitHub-hosted runners are rate-limited by Maven Central, which makes
+          # the build fail to resolve every artifact hosted there.
+          gradle_home="${GRADLE_USER_HOME:-$HOME/.gradle}"
+          mkdir -p "$gradle_home/init.d"
+          cp .github/gradle/maven-central-mirror.gradle "$gradle_home/init.d/"
+
+      - name: Run lint, unit tests and strict compiler checks
+        # -PstrictChecks promotes Kotlin compiler warnings, Android lint warnings
+        # and rustc warnings to errors. The dependency update checks are kept
+        # informational so the next step can apply Dependabot's cooldown.
+        # --warning-mode fail does the same for Gradle deprecation warnings.
+        # Unit tests fail the step on any failure.
+        run: |
+          ./gradlew clean :app:lintDebug :app:lintRelease test :app:assembleDebug \
+            -PstrictChecks \
             -PskipSigning \
             --no-daemon \
             --max-workers=1 \
-            -Dorg.gradle.parallel=false
+            -Dorg.gradle.parallel=false \
+            --warning-mode fail
+
+      - name: Fail on any lint finding
+        # Lint's "information" severity does not fail the Gradle build, so check
+        # the XML reports as well and require them to be completely empty.
+        # Ignore dependency-version findings until a release is old enough for
+        # Dependabot to propose it. The 12-day window covers Dependabot's 5-day
+        # cooldown plus up to 7 days until its next weekly run, and applies to
+        # every package including the Gradle wrapper.
+        env:
+          VERSION_COOLDOWN_DAYS: '12'
+        run: python3 .github/scripts/check-lint.py
+
+  verify-reproducible:
+    name: Reproducible build
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *jdk
+      - *java
+      - *android
+      - *sdk
+      - *rust
+      - *mirror
+
+      - name: Build release APK (first)
+        # Strict checks run on both builds so a warning cannot slip through, and
+        # both builds use identical flags so the APK comparison stays meaningful.
+        # Unit tests are not repeated here; the checks job already runs them for
+        # this commit, and they cannot affect the APK bytes.
+        run: |
+          ./gradlew clean :app:assembleRelease \
+            -PstrictChecks \
+            -PskipSigning \
+            --no-daemon \
+            --max-workers=1 \
+            -Dorg.gradle.parallel=false \
+            --warning-mode fail
           mkdir -p build/unsigned
           cp app/build/outputs/apk/release/*universal-release.apk build/unsigned/build1.apk
 
       - name: Clean and build release APK (second)
         run: |
           ./gradlew clean :app:assembleRelease \
+            -PstrictChecks \
             -PskipSigning \
             --no-daemon \
             --max-workers=1 \
-            -Dorg.gradle.parallel=false
+            -Dorg.gradle.parallel=false \
+            --warning-mode fail
           mkdir -p build/unsigned
           cp app/build/outputs/apk/release/*universal-release.apk build/unsigned/build2.apk
 
-      - name: Install verification tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends diffoscope
-
       - name: Compare APKs
+        id: compare
         run: |
           cmp -s build/unsigned/build1.apk build/unsigned/build2.apk
           echo "Reproducible build verification passed (APKs are identical)."
 
-      - name: diffoscope report on failure
-        if: failure()
+      - name: Generate diffoscope report on failure
+        if: steps.compare.outcome == 'failure'
         continue-on-error: true
-        run: diffoscope build/unsigned/build1.apk build/unsigned/build2.apk > diffoscope.txt || true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends diffoscope
+          diffoscope build/unsigned/build1.apk build/unsigned/build2.apk > diffoscope.txt || true
 
       - name: Upload diffoscope report
-        if: failure()
+        if: steps.compare.outcome == 'failure'
         uses: actions/upload-artifact@v7
         with:
           name: diffoscope-report
           path: diffoscope.txt
           retention-days: 7
+

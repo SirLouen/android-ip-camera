@@ -6,6 +6,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import java.util.ArrayDeque
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
@@ -19,17 +22,52 @@ import kotlin.math.abs
  * where every control call runs too.
  */
 @Suppress("DEPRECATION")
-class Camera1Capture private constructor(private val cameraId: Int, targetW: Int, targetH: Int) : CaptureBackend {
+class Camera1Capture private constructor(
+    private val cameraId: Int,
+    targetW: Int,
+    targetH: Int,
+    /** Called on a Camera1 error (e.g. the HAL evicting this client) so the service can reopen it. */
+    private val onError: ((Int) -> Unit)? = null,
+) : CaptureBackend {
     private val camera: Camera = openWithRetry(cameraId)
     var chosenW = targetW; private set
     var chosenH = targetH; private set
     override val width get() = chosenW
     override val height get() = chosenH
+    private var requestedFps = 30
+    /** User/day FPS range selected during preview start, restored when the night profile ends. */
+    @Volatile private var dayFpsRange: IntArray? = null
+    @Volatile private var nightProfileActive = false
+    @Volatile override var nightProfileMinFps: Int? = null
+        private set
 
     private var previewBuffers: Array<ByteArray>? = null
     private var onPreviewFrame: ((ByteArray) -> Unit)? = null
+    /**
+     * Camera1 delivers preview frames on the main looper. Encoding MJPEG (a full-resolution JPEG
+     * compress) synchronously there blocked the HAL callback and starved the SurfaceTexture/GL
+     * H.264 path, dropping it to a few frames per second. Hand copies to one worker and return
+     * the camera callback buffer immediately; frames are dropped when that worker is busy.
+     */
+    private val frameLock = Any()
+    private val freeFrameBuffers = ArrayDeque<ByteArray>()
+    private val frameExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "Camera1Frames-$cameraId").apply {
+            isDaemon = true
+            // Keep MJPEG/motion work below the GL H.264 feed when both are active.
+            priority = Thread.NORM_PRIORITY - 1
+        }
+    }
     @Volatile private var torchEnabled = false
     @Volatile private var stopped = false
+    /** Fixed focus state, so snapshots do not cancel it and autofocus again. */
+    @Volatile private var manualFocusDistance: Float? = null
+    @Volatile private var focusLocked = false
+    /** A restart lock is re-acquiring focus; snapshots must wait for that scan before capturing. */
+    @Volatile private var focusRestorePending = false
+    @Volatile private var focusRestoreAttempts = 0
+    /** Snapshot completions waiting for the restart focus scan to finish. Main thread only. */
+    private val focusRestoreWaiters = mutableListOf<() -> Unit>()
     /** This lens can only drive the flash if the HAL advertises FLASH_MODE_TORCH. */
     override val hasFlashUnit: Boolean
 
@@ -42,6 +80,16 @@ class Camera1Capture private constructor(private val cameraId: Int, targetW: Int
         hasFlashUnit = try {
             camera.parameters.supportedFlashModes?.contains(Camera.Parameters.FLASH_MODE_TORCH) == true
         } catch (_: Exception) { false }
+        // Camera2's CAMERA_ERROR_EVICTED (2) arrives here when another process or the HAL takes the
+        // device. Without this callback the preview silently stops until a viewer reconnects.
+        try {
+            camera.setErrorCallback { error, _ ->
+                Log.e(TAG, "Camera1[$cameraId] error $error")
+                if (!stopped) onError?.invoke(error)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Camera1[$cameraId] setErrorCallback failed: ${e.message}")
+        }
     }
 
     /** Starts the preview into [st] on the Camera1 thread. [onFrame] gets the NV21 preview frames. */
@@ -49,13 +97,24 @@ class Camera1Capture private constructor(private val cameraId: Int, targetW: Int
         worker.call { startPreview(st, fps, onFrame) }
 
     private fun startPreview(st: SurfaceTexture, fps: Int, onFrame: ((ByteArray) -> Unit)?) {
+        requestedFps = fps
         val p = camera.parameters
         p.setRecordingHint(true)                         // video mode → enables concurrent video snapshot
         p.setPreviewSize(chosenW, chosenH)
         p.supportedPreviewFpsRange?.let { ranges ->
-            val want = fps * 1000
-            (ranges.filter { it[1] >= want }.minByOrNull { it[0] } ?: ranges.maxByOrNull { it[1] })
-                ?.let { p.setPreviewFpsRange(it[0], it[1]) }
+            // Prefer the tightest advertised range containing the requested rate. Choosing the range
+            // with the lowest lower bound (the old behaviour) let auto-exposure drop to 7–15 FPS in
+            // low light even when the user asked for 30.
+            val selected = CaptureFps.select(
+                ranges.map { FpsRange(it[0] / 1000, it[1] / 1000) },
+                fps,
+            )
+            val match = selected?.let { want ->
+                ranges.firstOrNull { it[0] / 1000 == want.lower && it[1] / 1000 == want.upper }
+            }
+            dayFpsRange = match?.copyOf()
+            if (match != null) p.setPreviewFpsRange(match[0], match[1])
+            Log.i(TAG, "Camera1[$cameraId] fps range ${match?.contentToString() ?: "automatic"} (requested $fps)")
         }
         listOf(Camera.Parameters.FOCUS_MODE_CONTINUOUS_VIDEO,
                Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE,
@@ -76,18 +135,46 @@ class Camera1Capture private constructor(private val cameraId: Int, targetW: Int
         Log.i(TAG, "Camera1[$cameraId] preview ${chosenW}x$chosenH recHint focus=${p.focusMode}")
     }
 
-    /** NV21 preview frames for MJPEG and motion detection, delivered on the main looper. */
+    /** NV21 preview frames for MJPEG and motion detection, delivered to a worker thread. */
     private fun setPreviewFrameCallback(callback: (ByteArray) -> Unit) {
         onPreviewFrame = callback
         val bufferSize = chosenW * chosenH * 3 / 2
         previewBuffers = Array(3) { ByteArray(bufferSize) }
+        synchronized(frameLock) {
+            freeFrameBuffers.clear()
+            repeat(2) { freeFrameBuffers.addLast(ByteArray(bufferSize)) }
+        }
         camera.setPreviewCallbackWithBuffer { data, cam ->
             // A frame queued before stop() must not touch a camera the Camera1 thread is releasing.
-            if (stopped) return@setPreviewCallbackWithBuffer
-            onPreviewFrame?.invoke(data)
+            if (!stopped) dispatchPreviewFrame(data)
             cam.addCallbackBuffer(data)
         }
         previewBuffers?.forEach { camera.addCallbackBuffer(it) }
+    }
+
+    /**
+     * Copy one camera callback buffer to a free handoff buffer and process it off the camera
+     * thread. Returning the camera buffer above is what keeps the preview/GL path smooth.
+     */
+    private fun dispatchPreviewFrame(data: ByteArray) {
+        val callback = onPreviewFrame ?: return
+        val frame = synchronized(frameLock) { freeFrameBuffers.pollFirst() } ?: return
+        if (frame.size != data.size) {
+            synchronized(frameLock) { freeFrameBuffers.addLast(frame) }
+            return
+        }
+        System.arraycopy(data, 0, frame, 0, data.size)
+        try {
+            frameExecutor.execute {
+                try {
+                    if (!stopped) callback(frame)
+                } finally {
+                    synchronized(frameLock) { freeFrameBuffers.addLast(frame) }
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            synchronized(frameLock) { freeFrameBuffers.addLast(frame) }
+        }
     }
 
     /**
@@ -99,7 +186,7 @@ class Camera1Capture private constructor(private val cameraId: Int, targetW: Int
         if (stopped) { onJpeg(null); return }
         // One completion is guaranteed: either the picture callback fires, takePicture throws, or a
         // watchdog bails out — so the caller can never hang and the preview is always resumed.
-        val fired = AtomicBoolean(false)   // guards the AF-callback vs 1200ms-fallback double shoot
+        val fired = AtomicBoolean(false)   // guards the AF-callback vs fallback double shoot
         val done = AtomicBoolean(false)    // guards single completion (picture, error, or timeout)
         val handler = Handler(Looper.getMainLooper())
         fun finish(result: ByteArray?) {
@@ -130,12 +217,113 @@ class Camera1Capture private constructor(private val cameraId: Int, targetW: Int
                 }
             }
         }
-        try {
-            camera.cancelAutoFocus()
-            camera.autoFocus { _, _ -> shoot() }                              // capture the instant AF locks
-            handler.postDelayed({ shoot() }, 1200)                            // fallback if AF never calls back
-        } catch (e: Exception) { shoot() }
+        // Manual focus and focus lock must survive a snapshot: cancelAutoFocus()/autoFocus() here
+        // would throw away the fixed position and make the camera hunt again. The exception is a
+        // lock that is still re-acquiring focus after a camera restart: capture only after that
+        // scan finishes, otherwise the snapshot would be taken while the lens is still moving.
+        if (focusLocked) {
+            if (focusRestorePending) {
+                val waiter = { shoot() }
+                focusRestoreWaiters.add(waiter)
+                // If the restart scan never completes, stop waiting, run one final AF and capture
+                // after it; a slow focus recovery must not return a permanently blurry snapshot.
+                handler.postDelayed({
+                    focusRestoreWaiters.remove(waiter)
+                    if (!focusRestorePending || stopped) {
+                        shoot()
+                        return@postDelayed
+                    }
+                    focusRestorePending = false
+                    focusRestoreAttempts = 0
+                    try {
+                        camera.cancelAutoFocus()
+                        camera.autoFocus { _, _ -> shoot() }
+                        handler.postDelayed({ shoot() }, 3000)
+                    } catch (e: Exception) { shoot() }
+                }, 5000)
+            } else {
+                shoot()
+            }
+        } else if (manualFocusDistance != null) {
+            shoot()
+        } else {
+            try {
+                camera.cancelAutoFocus()
+                camera.autoFocus { _, _ -> shoot() }                          // capture the instant AF locks
+                handler.postDelayed({ shoot() }, 3000)                        // fallback if AF never calls back
+            } catch (e: Exception) { shoot() }
+        }
     }
+
+    /**
+     * Apply the legacy live night profile without restarting preview:
+     *  - pick the advertised FPS range with the lowest minimum, so AE can stretch exposure,
+     *  - select SCENE_MODE_NIGHT when the driver supports it,
+     *  - restore the user's day FPS range and SCENE_MODE_AUTO when disabled.
+     * A driver that rejects the combined parameters is retried with the FPS change only.
+     */
+    override fun setNightProfile(enabled: Boolean) {
+        if (stopped || nightProfileActive == enabled) return
+        var applied = applyNightParameters(enabled, includeScene = true)
+        if (!applied) applied = applyNightParameters(enabled, includeScene = false)
+        if (applied) {
+            nightProfileActive = enabled
+            nightProfileMinFps = if (enabled) {
+                try {
+                    lowestMinFpsRange(camera.parameters)?.let { range ->
+                        Math.round(range[0] / 1000.0).toInt().coerceAtLeast(1)
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+            } else {
+                null
+            }
+            val appliedRange = try {
+                if (enabled) {
+                    lowestMinFpsRange(camera.parameters)?.contentToString()
+                } else {
+                    dayFpsRange?.contentToString()
+                }
+            } catch (_: Exception) {
+                null
+            } ?: "unchanged"
+            Log.i(
+                TAG,
+                "Camera1[$cameraId] night profile ${if (enabled) "on" else "off"} " +
+                    "(requested=${requestedFps}fps, fps=$appliedRange, " +
+                    "scene=${if (enabled) "night" else "auto"})",
+            )
+        } else {
+            Log.w(TAG, "Camera1[$cameraId] could not ${if (enabled) "enable" else "disable"} night profile")
+        }
+    }
+
+    private fun applyNightParameters(enabled: Boolean, includeScene: Boolean): Boolean = try {
+        val p = camera.parameters
+        if (enabled) {
+            lowestMinFpsRange(p)?.let { p.setPreviewFpsRange(it[0], it[1]) }
+            if (includeScene && p.supportedSceneModes?.contains(Camera.Parameters.SCENE_MODE_NIGHT) == true) {
+                p.sceneMode = Camera.Parameters.SCENE_MODE_NIGHT
+            }
+        } else {
+            dayFpsRange?.let { p.setPreviewFpsRange(it[0], it[1]) }
+            if (includeScene) {
+                try { p.sceneMode = Camera.Parameters.SCENE_MODE_AUTO } catch (_: Exception) {}
+            }
+        }
+        camera.parameters = p
+        true
+    } catch (e: Exception) {
+        Log.w(TAG, "Camera1[$cameraId] night parameters (scene=$includeScene): ${e.message}")
+        false
+    }
+
+    /** The advertised range with the lowest minimum FPS; ties prefer the higher maximum. */
+    private fun lowestMinFpsRange(p: Camera.Parameters): IntArray? =
+        p.supportedPreviewFpsRange?.minWithOrNull(
+            compareBy<IntArray> { it[0] }.thenByDescending { it[1] },
+        )
 
     override fun getTorch(): Boolean = torchEnabled
     override fun setTorch(on: Boolean) = live { p ->
@@ -158,6 +346,11 @@ class Camera1Capture private constructor(private val cameraId: Int, targetW: Int
     /** Robust AF: continuous mode ignores autoFocus(), so switch to AUTO, scan, then restore continuous. */
     override fun triggerAutoFocus() {
         if (stopped) return
+        focusLocked = false
+        manualFocusDistance = null
+        focusRestorePending = false
+        focusRestoreAttempts = 0
+        notifyFocusWaiters()
         try {
             val p = camera.parameters
             if (p.supportedFocusModes?.contains(Camera.Parameters.FOCUS_MODE_AUTO) == true) {
@@ -181,6 +374,11 @@ class Camera1Capture private constructor(private val cameraId: Int, targetW: Int
      * hyperfocal/infinity), not the current AF position — where the hardware supports it.
      */
     override fun setManualFocus(distance: Float) = live { p ->
+        focusLocked = false
+        focusRestorePending = false
+        focusRestoreAttempts = 0
+        manualFocusDistance = distance.takeIf { it >= 0f }
+        notifyFocusWaiters()
         val modes = p.supportedFocusModes
         if (distance < 0f) {
             listOf(Camera.Parameters.FOCUS_MODE_CONTINUOUS_VIDEO, Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE)
@@ -196,6 +394,143 @@ class Camera1Capture private constructor(private val cameraId: Int, targetW: Int
                 else -> null
             }
             mode?.let { p.focusMode = it }
+            Log.i(TAG, "manual focus $distance -> mode ${p.focusMode}")
+        }
+    }
+
+    /**
+     * Freeze autofocus at the lens' current position on Camera1. FOCUS_MODE_AUTO does not move the
+     * lens unless autoFocus() is called, so simply selecting it stops continuous autofocus without
+     * changing focus. Snapshot capture also skips its usual AF scan while locked.
+     */
+    override fun setFocusLock(locked: Boolean) = live { p ->
+        focusLocked = locked
+        focusRestorePending = false
+        focusRestoreAttempts = 0
+        if (locked) manualFocusDistance = null
+        notifyFocusWaiters()
+        val modes = p.supportedFocusModes
+        if (locked) {
+            listOf(
+                Camera.Parameters.FOCUS_MODE_AUTO,
+                Camera.Parameters.FOCUS_MODE_MACRO,
+                Camera.Parameters.FOCUS_MODE_FIXED,
+            ).firstOrNull { modes?.contains(it) == true }?.let { p.focusMode = it }
+        } else {
+            listOf(Camera.Parameters.FOCUS_MODE_CONTINUOUS_VIDEO, Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE)
+                .firstOrNull { modes?.contains(it) == true }?.let { p.focusMode = it }
+        }
+        Log.i(TAG, "focus lock $locked -> mode ${p.focusMode}")
+    }
+
+    /** Current optimal focus distance in dioptres, when the HAL reports one. */
+    override fun currentFocusDistance(): Float? {
+        if (stopped) return null
+        return try {
+            val distances = FloatArray(3)
+            camera.parameters.getFocusDistances(distances)
+            val meters = distances[Camera.Parameters.FOCUS_DISTANCE_OPTIMAL_INDEX]
+            when {
+                meters.isInfinite() -> 0f
+                meters > 0f && meters.isFinite() -> 1f / meters
+                else -> null
+            }
+        } catch (_: Exception) { null }
+    }
+
+    /**
+     * Camera1 cannot set a focus distance, so restoring a saved lock means running one AF scan on
+     * the new session and then holding the result. The old code only switched to AUTO, which froze
+     * the lens at its post-restart default and left the stream blurry. A few retries cover HALs
+     * whose first scan after the video reconfiguration fails.
+     */
+    override fun restoreFocusLock(distance: Float?) {
+        focusLocked = true
+        manualFocusDistance = null
+        focusRestorePending = true
+        focusRestoreAttempts = 0
+        Log.i(TAG, "restore focus lock (saved ${distance ?: "unknown"} D)")
+        startFocusRestore()
+    }
+
+    private fun startFocusRestore() {
+        if (stopped || !focusLocked) {
+            focusRestorePending = false
+            notifyFocusWaiters()
+            return
+        }
+        focusRestorePending = true
+        try {
+            val p = camera.parameters
+            if (p.supportedFocusModes?.contains(Camera.Parameters.FOCUS_MODE_AUTO) == true) {
+                if (p.focusMode != Camera.Parameters.FOCUS_MODE_AUTO) {
+                    p.focusMode = Camera.Parameters.FOCUS_MODE_AUTO
+                    camera.parameters = p
+                }
+                // Do not cancelAutoFocus() first: it resets the lens to its default. In AUTO mode
+                // autoFocus() performs one scan and the lens then stays where that scan left it.
+                camera.autoFocus { success, _ -> onFocusRestoreResult(success) }
+                // Some HALs never call back; retry rather than leaving the lens mid-scan forever.
+                Handler(Looper.getMainLooper()).postDelayed({
+                    if (focusRestorePending && focusLocked && !stopped) {
+                        Log.w(TAG, "focus restore AF timed out")
+                        onFocusRestoreResult(false)
+                    }
+                }, 5000)
+            } else {
+                val modes = p.supportedFocusModes
+                listOf(
+                    Camera.Parameters.FOCUS_MODE_MACRO,
+                    Camera.Parameters.FOCUS_MODE_FIXED,
+                    Camera.Parameters.FOCUS_MODE_INFINITY,
+                ).firstOrNull { modes?.contains(it) == true }?.let { p.focusMode = it }
+                camera.parameters = p
+                focusRestorePending = false
+                Log.i(TAG, "focus restore using fixed mode ${p.focusMode}")
+                notifyFocusWaiters()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "focus restore: ${e.message}")
+            onFocusRestoreResult(false)
+        }
+    }
+
+    private fun onFocusRestoreResult(success: Boolean) {
+        if (stopped || !focusLocked) {
+            focusRestorePending = false
+            notifyFocusWaiters()
+            return
+        }
+        if (success) {
+            focusRestorePending = false
+            focusRestoreAttempts = 0
+            Log.i(TAG, "focus restore AF locked")
+            notifyFocusWaiters()
+            return
+        }
+        if (focusRestoreAttempts >= 2) {
+            focusRestorePending = false
+            Log.w(TAG, "focus restore AF failed after retries")
+            notifyFocusWaiters()
+            return
+        }
+        focusRestoreAttempts++
+        Handler(Looper.getMainLooper()).postDelayed({
+            if (focusLocked && focusRestorePending && !stopped) startFocusRestore()
+            else {
+                focusRestorePending = false
+                notifyFocusWaiters()
+            }
+        }, 700)
+    }
+
+    /** Release snapshots waiting on a restart focus scan. Main thread only. */
+    private fun notifyFocusWaiters() {
+        if (focusRestoreWaiters.isEmpty()) return
+        val waiters = focusRestoreWaiters.toList()
+        focusRestoreWaiters.clear()
+        waiters.forEach {
+            try { it() } catch (_: Exception) {}
         }
     }
 
@@ -222,6 +557,7 @@ class Camera1Capture private constructor(private val cameraId: Int, targetW: Int
         val startedAt = SystemClock.elapsedRealtime()
         try { camera.setPreviewCallbackWithBuffer(null) } catch (_: Exception) {}
         try { camera.stopPreview() } catch (_: Exception) {}
+        try { frameExecutor.shutdownNow() } catch (_: Exception) {}
         try { afterPreview?.invoke() } catch (_: Exception) {}
         try { camera.release() } catch (_: Exception) {}
         val endedAt = SystemClock.elapsedRealtime()
@@ -247,8 +583,15 @@ class Camera1Capture private constructor(private val cameraId: Int, targetW: Int
          * take seconds to answer while it restarts. A caller cancelled meanwhile never leaks the
          * device: it is released there once the open ends, before anything queued after it.
          */
-        suspend fun open(pickCamera: () -> Int, targetW: Int, targetH: Int): Camera1Capture =
-            worker.call(discard = { it.stopped = true; it.close(null) }) { Camera1Capture(pickCamera(), targetW, targetH) }
+        suspend fun open(
+            pickCamera: () -> Int,
+            targetW: Int,
+            targetH: Int,
+            onError: ((Int) -> Unit)? = null,
+        ): Camera1Capture =
+            worker.call(discard = { it.stopped = true; it.close(null) }) {
+                Camera1Capture(pickCamera(), targetW, targetH, onError)
+            }
 
         /**
          * Waits until every Camera1 open and release queued so far has finished, an open whose caller

@@ -22,6 +22,16 @@ interface CaptureBackend {
     fun setTorch(on: Boolean)
     fun setExposure(ev: Int)
     fun setZoom(ratio: Float)
+    /**
+     * Enables/disables the legacy live night profile in-place: the driver's slowest preview FPS
+     * range and its night scene mode where supported. The default is a no-op for CameraX, which
+     * uses the night profile only on the Camera1 live-video path.
+     */
+    fun setNightProfile(enabled: Boolean) {}
+
+    /** Minimum FPS of the active live night profile, or null when it is not active. */
+    val nightProfileMinFps: Int? get() = null
+
     fun triggerAutoFocus()
     /**
      * Manual focus. [distance] in 0f..1f is a normalized fixed focus distance
@@ -29,5 +39,24 @@ interface CaptureBackend {
      * continuous autofocus. Backends apply this on a best-effort basis.
      */
     fun setManualFocus(distance: Float)
+    /**
+     * Freezes the lens at its current position when [locked] is true, so continuous autofocus
+     * stops hunting. Unlocking returns to the normal continuous autofocus mode. This is different
+     * from [setManualFocus]: it does not move the lens to a new distance, it keeps whatever
+     * position autofocus last found. Backends apply this on a best-effort basis.
+     */
+    fun setFocusLock(locked: Boolean)
+    /**
+     * The current lens focus distance in dioptres (0 = infinity), when the backend can report it.
+     * Used to save where a lock was taken so it can be restored after a camera restart.
+     */
+    fun currentFocusDistance(): Float? = null
+    /**
+     * Re-applies a saved focus lock after the camera restarts. [distance] is the dioptre position
+     * captured when the lock was taken, if known. Backends that can address focus distance apply
+     * it directly; Camera1 has no distance setter, so it runs a one-shot autofocus and holds the
+     * result instead. Defaults to a plain lock for backends that do not distinguish the two.
+     */
+    fun restoreFocusLock(distance: Float?) { setFocusLock(true) }
     fun stop()
 }

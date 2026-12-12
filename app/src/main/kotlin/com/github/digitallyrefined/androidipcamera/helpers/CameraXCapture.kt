@@ -1,10 +1,14 @@
 package com.github.digitallyrefined.androidipcamera.helpers
 
 import android.content.Context
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -12,6 +16,7 @@ import android.util.Log
 import android.util.Range
 import android.util.Size
 import android.view.Surface
+import androidx.annotation.OptIn as AndroidXOptIn
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
@@ -54,6 +59,7 @@ class CameraXCapture(
     private val front: Boolean,
     private val cameraId: String?,
     private val desired: Size,
+    private val requestedFps: Int,
     private val previewSurfaceProvider: Preview.SurfaceProvider? = null,
     private val encoderSurfaceProvider: Preview.SurfaceProvider? = null,
     private val onEncoderSurfaceFallback: (() -> Unit)? = null,
@@ -101,8 +107,37 @@ class CameraXCapture(
     @Volatile private var exposureIndex: Int? = null
     // Cached manual focus (0f..1f) so it can be re-applied after an async (re)bind; null = autofocus.
     @Volatile private var manualFocus: Float? = null
+    /** True while the lens is frozen at its current position by the focus-lock control. */
+    @Volatile private var focusLocked = false
+    /** Dioptre position saved with the lock so it can be restored exactly after a camera restart. */
+    @Volatile private var lockedFocusDistance: Float? = null
+    /** Latest reported lens focus distance in diopters; used to lock exactly where AF left the lens. */
+    @Volatile private var lastFocusDistance: Float? = null
+    /** Latest reported lens motion state; snapshots wait out MOVING so a still is not taken mid-move. */
+    @Volatile private var lastLensState: Int? = null
+    /** A LEGACY restore AF scan (see [scanAndHoldFocus]) is still running. */
+    @Volatile private var focusRestorePending = false
+    /**
+     * LEGACY Camera2 HALs only accept focus distance 0 (infinity), so a saved lock position cannot
+     * be applied as a distance there; restoring it means scanning once and holding the result.
+     */
+    private val legacyHardware: Boolean by lazy {
+        try {
+            val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val id = logicalCameraId?.takeIf { it in cm.cameraIdList }
+                ?: cm.cameraIdList.firstOrNull { candidate ->
+                    cm.getCameraCharacteristics(candidate).get(CameraCharacteristics.LENS_FACING) ==
+                        if (front) CameraCharacteristics.LENS_FACING_FRONT
+                        else CameraCharacteristics.LENS_FACING_BACK
+                }
+            id != null &&
+                cm.getCameraCharacteristics(id).get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL) ==
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY
+        } catch (_: Exception) { false }
+    }
     private val main = ContextCompat.getMainExecutor(ctx)
     private val analysisExec = Executors.newSingleThreadExecutor()
+    @Volatile private var sensorIsoMax: Int? = null
 
     // Latest analysis frame in NV21, so a still can fall back to it when the HAL's takePicture()
     // stalls or the camera is mid-restart — a guaranteed JPEG beats a 503.
@@ -119,7 +154,21 @@ class CameraXCapture(
         ?.substringAfter(':', "")
         ?.takeIf { it.isNotBlank() }
 
-    @OptIn(ExperimentalCamera2Interop::class)
+    /** Upper ISO sensitivity the bound sensor reports, used by the Camera AE night trigger. */
+    private fun readSensorIsoMax(): Int? = try {
+        val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val id = logicalCameraId?.takeIf { it in cm.cameraIdList }
+            ?: cm.cameraIdList.firstOrNull { candidate ->
+                cm.getCameraCharacteristics(candidate).get(CameraCharacteristics.LENS_FACING) ==
+                    if (front) CameraCharacteristics.LENS_FACING_FRONT
+                    else CameraCharacteristics.LENS_FACING_BACK
+            }
+        id?.let { cm.getCameraCharacteristics(it).get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.upper }
+    } catch (_: Exception) {
+        null
+    }
+
+    @AndroidXOptIn(ExperimentalCamera2Interop::class)
     fun start() {
         val future = ProcessCameraProvider.getInstance(ctx)
         future.addListener({
@@ -143,19 +192,42 @@ class CameraXCapture(
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
                 val analysisInterop = Camera2Interop.Extender(aBuilder)
-                physicalCameraId?.let { analysisInterop.setPhysicalCameraId(it) }
-                // Some legacy HALs (e.g. this phone's rear cam) stall the analysis stream unless an AE
-                // target FPS range is set. Use the WIDEST advertised range, not a fixed lock — AE stays
-                // fully auto (drops low for light in the dark, up to 30 in good light).
-                aeFpsRange()?.let {
+                analysisInterop.setPhysicalCameraIdIfSupported(physicalCameraId)
+                sensorIsoMax = readSensorIsoMax()
+                analysisInterop.setSessionCaptureCallback(object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult,
+                    ) {
+                        result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { lastFocusDistance = it }
+                        result.get(CaptureResult.LENS_STATE)?.let { lastLensState = it }
+                        CameraLightMeter.reportAe(
+                            result.get(CaptureResult.SENSOR_SENSITIVITY),
+                            sensorIsoMax,
+                            result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
+                            result.get(CaptureResult.SENSOR_FRAME_DURATION),
+                        )
+                    }
+                })
+                // Request the tightest advertised range around the configured FPS. The previous
+                // "widest range" choice let auto-exposure fall to the lower bound (often 7–15 FPS)
+                // in low light, so a 30 FPS recording could run far below its target. The range is
+                // still driven by auto-exposure; this is not a fixed high-speed session.
+                val fpsRange = targetFpsRange()
+                fpsRange?.let {
                     analysisInterop.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
-                    Log.i(TAG, "AE fps range $it (auto within range)")
+                    Log.i(TAG, "AE fps range $it (requested $requestedFps)")
                 }
                 analysisUseCase = aBuilder.build()
                     .also { a -> a.setAnalyzer(analysisExec) { img ->
+                        if (img.width != width || img.height != height) {
+                            Log.i(TAG, "analysis size ${img.width}x${img.height} (desired ${desired.width}x${desired.height})")
+                        }
                         width = img.width; height = img.height
                         hasProducedFrame = true
                         lastFrameAtMs = SystemClock.elapsedRealtime()
+                        CameraLightMeter.reportYuvLuma(img)
                         try {
                             val crop = img.cropRect
                             val nv21 = synchronized(nv21Lock) {
@@ -179,18 +251,32 @@ class CameraXCapture(
                 val imageCaptureBuilder = ImageCapture.Builder()
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                     .setTargetRotation(Surface.ROTATION_0)
-                physicalCameraId?.let { Camera2Interop.Extender(imageCaptureBuilder).setPhysicalCameraId(it) }
+                // On LEGACY HALs the default (full-sensor) still surface can bust the concurrent
+                // stream budget, and CameraX then silently downgrades ImageAnalysis to 640x480
+                // instead of failing the bind. Cap the still at the stream size there so the
+                // requested analysis resolution sticks; modern HALs keep full-res stills.
+                if (legacyHardware) {
+                    imageCaptureBuilder.setResolutionSelector(
+                        ResolutionSelector.Builder()
+                            .setAspectRatioStrategy(AspectRatioStrategy(ratio, AspectRatioStrategy.FALLBACK_RULE_AUTO))
+                            .setResolutionStrategy(ResolutionStrategy(desired, ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
+                            .build()
+                    )
+                }
+                Camera2Interop.Extender(imageCaptureBuilder).setPhysicalCameraIdIfSupported(physicalCameraId)
                 imageCapture = imageCaptureBuilder.build()
                 previewSurfaceProvider?.let { pv ->
                     val previewBuilder = Preview.Builder().setResolutionSelector(sel)
                         .setTargetRotation(Surface.ROTATION_0)
-                    physicalCameraId?.let { Camera2Interop.Extender(previewBuilder).setPhysicalCameraId(it) }
+                    fpsRange?.let { previewBuilder.setTargetFrameRate(it) }
+                    Camera2Interop.Extender(previewBuilder).setPhysicalCameraIdIfSupported(physicalCameraId)
                     previewUseCase = previewBuilder.build().also { it.setSurfaceProvider(pv) }
                 }
                 encoderSurfaceProvider?.let { pv ->
                     val previewBuilder = Preview.Builder().setResolutionSelector(sel)
                         .setTargetRotation(Surface.ROTATION_0)
-                    physicalCameraId?.let { Camera2Interop.Extender(previewBuilder).setPhysicalCameraId(it) }
+                    fpsRange?.let { previewBuilder.setTargetFrameRate(it) }
+                    Camera2Interop.Extender(previewBuilder).setPhysicalCameraIdIfSupported(physicalCameraId)
                     encoderUseCase = previewBuilder.build().also { it.setSurfaceProvider(pv) }
                 }
                 boundSelector = logicalCameraId?.let { requestedId ->
@@ -207,78 +293,82 @@ class CameraXCapture(
         }, main)
     }
 
-    /** (Re)bind the streaming use cases on the main thread. ImageCapture is always co-bound so a still
-     *  can snap directly from the already-bound use case — never a per-shot unbind/rebind cycle (which
-     *  hangs the session configuration on some HALs). */
+    /** (Re)bind the streaming use cases on the main thread. When the device cannot fit every
+     *  requested use case, shed the optional ones in [CameraXBindingPolicy] order. The encoder
+     *  surface is the last to go: the CPU-fed YUV fallback cannot sustain full-HD frame rates. */
+    @AndroidXOptIn(ExperimentalCamera2Interop::class)
     private fun rebind() {
         if (released) return
         val p = provider ?: return
         val sel = boundSelector ?: return
         val analysis = analysisUseCase ?: return
-        val cases = mutableListOf<androidx.camera.core.UseCase>()
-        previewUseCase?.let { cases.add(it) }
-        encoderUseCase?.let { cases.add(it) }
-        cases.add(analysis)
-        imageCapture?.let { cases.add(it) }
-        p.unbindAll()
-        // On slow HALs (e.g. Exynos 7420) the previous camera close() can take 400ms–6s.
-        // bindToLifecycle() may fail if the HAL hasn't finished tearing down. Retry a few
-        // times before falling back to degraded surface combinations.
-        val maxRetries = 3
+        val candidates = CameraXBindingPolicy.candidates(
+            display = previewUseCase != null,
+            encoder = encoderUseCase != null,
+            still = imageCapture != null,
+        )
+        var bound: CameraXBinding? = null
         var lastException: Exception? = null
-        for (attempt in 1..maxRetries) {
-            try {
-                camera = p.bindToLifecycle(owner, sel, *cases.toTypedArray())
-                encoderSurfaceBound = encoderUseCase != null && cases.any { it === encoderUseCase }
-                lastException = null
-                break
-            } catch (e: Exception) {
-                lastException = e
-                if (attempt < maxRetries) {
-                    Log.w(TAG, "bindToLifecycle failed (attempt $attempt/$maxRetries): ${e.message}; retrying in 500ms...")
-                    Thread.sleep(500)
-                } else {
-                    Log.e(TAG, "bindToLifecycle failed after $maxRetries attempts: ${e.message}")
-                }
-            }
-        }
-        if (lastException != null) {
-            // Co-binding the encoder surface with a still stream can exceed some HALs' concurrent-stream
-            // limit. Rather than lose the camera, shed the encoder surface / screen preview and keep
-            // ImageAnalysis + ImageCapture (software YUV stream, full-res stills intact).
-            if (encoderUseCase != null || previewUseCase != null) {
-                Log.w(TAG, "Attempting fallback: dropping encoder surface / preview...")
-                try {
-                    encoderUseCase = null
-                    previewUseCase = null
-                    encoderSurfaceBound = false
-                    p.unbindAll()
-                    camera = p.bindToLifecycle(owner, sel, analysis, imageCapture ?: throw RuntimeException("ImageCapture not initialized"))
-                    onEncoderSurfaceFallback?.invoke()
-                } catch (e: Exception) {
-                    Log.e(TAG, "fallback rebind failed: ${e.message}")
-                    throw e
-                }
-            } else {
-                // Last resort: a lone ImageCapture should always be bindable.
-                Log.w(TAG, "Attempting fallback: binding ImageCapture alone...")
+        for ((index, candidate) in candidates.withIndex()) {
+            val cases = mutableListOf<androidx.camera.core.UseCase>()
+            if (candidate.display) previewUseCase?.let { cases.add(it) }
+            if (candidate.encoder) encoderUseCase?.let { cases.add(it) }
+            cases.add(analysis)
+            if (candidate.still) imageCapture?.let { cases.add(it) }
+            // On slow HALs (e.g. Exynos 7420) the previous camera close() can take 400ms–6s.
+            // bindToLifecycle() may fail if the HAL hasn't finished tearing down, so retry the
+            // requested combination; reduced combinations are attempted once each.
+            val attempts = if (index == 0) 3 else 1
+            for (attempt in 1..attempts) {
                 try {
                     p.unbindAll()
-                    camera = p.bindToLifecycle(owner, sel, imageCapture ?: throw RuntimeException("ImageCapture not initialized"))
-                    encoderSurfaceBound = false
+                    camera = p.bindToLifecycle(owner, sel, *cases.toTypedArray())
+                    bound = candidate
+                    lastException = null
+                    break
                 } catch (e: Exception) {
-                    Log.e(TAG, "ImageCapture-alone rebind failed: ${e.message}")
-                    throw e
+                    lastException = e
+                    // A rejected surface combination will not become valid on a retry; only slow
+                    // HAL teardown benefits from waiting, so move on to the next combination.
+                    val unsupported = e.message?.contains("No supported surface combination") == true
+                    if (attempt < attempts && !unsupported) {
+                        Log.w(TAG, "bindToLifecycle failed (attempt $attempt/$attempts): ${e.message}; retrying in 500ms...")
+                        Thread.sleep(500)
+                    } else break
                 }
             }
+            if (bound != null) break
+            if (candidates.size > 1) Log.w(TAG, "bind $candidate failed: ${lastException?.message}")
         }
+        if (bound == null) {
+            Log.e(TAG, "bindToLifecycle failed after ${candidates.size} combinations: ${lastException?.message}")
+            throw lastException ?: IllegalStateException("Could not bind the camera")
+        }
+        encoderSurfaceBound = bound.encoder && encoderUseCase != null
+        if (encoderUseCase != null && !bound.encoder) {
+            Log.w(TAG, "Could not keep the H.264 encoder surface; using software YUV encoding")
+            encoderUseCase = null
+            onEncoderSurfaceFallback?.invoke()
+        }
+        if (previewUseCase != null && !bound.display) {
+            Log.w(TAG, "Could not keep the on-phone preview in this camera session")
+            previewUseCase = null
+        }
+        if (imageCapture != null && !bound.still) {
+            Log.w(TAG, "Could not keep full-resolution stills; snapshots use the analysis frame")
+            imageCapture = null
+        }
+        Log.i(TAG, "bound use cases: display=${bound.display} encoder=${bound.encoder} still=${bound.still}; analysis=true")
         // Re-apply cached controls, since rebinding replaces the camera control.
         val cc = camera?.cameraControl
-        if (torchEnabled && hasFlashUnit) try { cc?.enableTorch(true) } catch (_: Exception) {}
+        if (torchEnabled && hasFlashUnit) setTorch(true)
         zoomRatio?.let { applyZoomWithRetry(it) }
         exposureIndex?.let { try { cc?.setExposureCompensationIndex(it) } catch (_: Exception) {} }
-        manualFocus?.let { setManualFocus(it) }
+        if (focusLocked) applyFocusLock(fromRestore = lockedFocusDistance != null)
+        else manualFocus?.let { setManualFocus(it) }
     }
+
+    private var zoomGeneration = 0
 
     /**
      * Apply a zoom ratio, retrying briefly on failure. Right after a (re)bind, CameraX's reported
@@ -287,24 +377,28 @@ class CameraXCapture(
      * camera's default range and succeeds on the first try. Without this retry, a saved sub-1.0x
      * zoom would silently fail to restore on app startup.
      */
-    private fun applyZoomWithRetry(ratio: Float, attemptsLeft: Int = 10) {
+    private fun applyZoomWithRetry(ratio: Float, attemptsLeft: Int = 10, generation: Int = ++zoomGeneration) {
+        if (generation != zoomGeneration || released) return
         val cc = camera?.cameraControl ?: return
         try {
             val future = cc.setZoomRatio(ratio)
             future.addListener({
+                if (generation != zoomGeneration || released) return@addListener
                 try {
                     future.get()
                 } catch (e: Exception) {
+                    if (generation != zoomGeneration || released) return@addListener
                     if (attemptsLeft > 0) {
-                        mainHandler.postDelayed({ applyZoomWithRetry(ratio, attemptsLeft - 1) }, 150)
+                        mainHandler.postDelayed({ applyZoomWithRetry(ratio, attemptsLeft - 1, generation) }, 150)
                     } else {
                         Log.e(TAG, "zoom $ratio failed after retries: ${e.message}")
                     }
                 }
             }, main)
         } catch (e: Exception) {
+            if (generation != zoomGeneration || released) return
             if (attemptsLeft > 0) {
-                mainHandler.postDelayed({ applyZoomWithRetry(ratio, attemptsLeft - 1) }, 150)
+                mainHandler.postDelayed({ applyZoomWithRetry(ratio, attemptsLeft - 1, generation) }, 150)
             } else {
                 Log.e(TAG, "zoom $ratio rejected after retries: ${e.message}")
             }
@@ -312,8 +406,8 @@ class CameraXCapture(
     }
 
     override fun captureStill(onJpeg: (ByteArray?) -> Unit) {
-        val ic = imageCapture ?: return onJpeg(null)
         if (provider == null || released) return onJpeg(null)
+        val ic = imageCapture ?: return onJpeg(frameFallbackJpeg())
         // ImageCapture stays bound from start(), so a still needs no rebind — per-shot unbind/rebind
         // cycles hang the session configuration on some HALs. Just snap from the bound use case.
         main.execute {
@@ -349,10 +443,27 @@ class CameraXCapture(
                     }
                 })
             }
+            // A fresh lock/manual restore moves the lens over several frames; taking the still
+            // mid-move gives a blurry photo even though the repeating stream settles sharp a
+            // moment later. Wait briefly for the lens to stop (bounded by the watchdog above).
+            var settleChecks = 0
+            val shootWhenSettled = object : Runnable {
+                override fun run() {
+                    if (finished || released) return
+                    val waiting = (focusLocked || manualFocus != null) &&
+                        (focusRestorePending || lastLensState == CameraMetadata.LENS_STATE_MOVING)
+                    if (waiting && settleChecks < 30) {
+                        settleChecks++
+                        mainHandler.postDelayed(this, 100)
+                    } else {
+                        shoot.run()
+                    }
+                }
+            }
             // Wait for the re-applied zoom to actually take effect, else the still would be captured
             // at the reset (1.0x) zoom.
             val zoomFuture = zoomRatio?.let { r -> try { camera?.cameraControl?.setZoomRatio(r) } catch (_: Exception) { applyZoomWithRetry(r); null } }
-            if (zoomFuture != null) zoomFuture.addListener(shoot, main) else shoot.run()
+            if (zoomFuture != null) zoomFuture.addListener(shootWhenSettled, main) else shootWhenSettled.run()
         }
     }
 
@@ -388,15 +499,21 @@ class CameraXCapture(
     override fun setTorch(on: Boolean) {
         // Lenses without a flash unit must report OFF even when asked for ON, so the service knows
         // to route the torch through a flash-capable camera instead.
-        torchEnabled = on && hasFlashUnit
-        if (on && !hasFlashUnit) return
+        if (on && !hasFlashUnit) {
+            torchEnabled = false
+            return
+        }
         try {
             val future = camera?.cameraControl?.enableTorch(on) ?: return
             // enableTorch reports failure through the future, not by throwing — observe it or the
-            // failure is completely silent and internal state drifts from the real LED.
+            // failure is completely silent and internal state drifts from the real LED. Do not set
+            // [torchEnabled] optimistically: the service's verifier uses getTorch() to decide
+            // whether the LED stuck, so an enable that lost the race against a settling camera
+            // must read as off and be retried instead of looking successful.
             future.addListener({
                 try {
                     future.get()
+                    torchEnabled = on
                 } catch (e: Exception) {
                     Log.w(TAG, "enableTorch($on): ${e.message}")
                     if (on) torchEnabled = false
@@ -409,8 +526,11 @@ class CameraXCapture(
     }
     override fun setExposure(ev: Int) { exposureIndex = ev; try { camera?.cameraControl?.setExposureCompensationIndex(ev) } catch (_: Exception) {} }
     override fun setZoom(ratio: Float) { zoomRatio = ratio; applyZoomWithRetry(ratio) }
-    @OptIn(ExperimentalCamera2Interop::class)
+    @AndroidXOptIn(ExperimentalCamera2Interop::class)
     override fun triggerAutoFocus() {
+        focusLocked = false
+        lockedFocusDistance = null
+        focusRestorePending = false
         try {
             val cam = camera ?: return
             // Drop any manual-focus override, else the lingering CONTROL_AF_MODE_OFF
@@ -429,8 +549,11 @@ class CameraXCapture(
      * in diopters (0f = infinity, 1f = the lens' minimum focus distance / nearest). A negative
      * value clears the override and restores continuous autofocus.
      */
-    @OptIn(ExperimentalCamera2Interop::class)
+    @AndroidXOptIn(ExperimentalCamera2Interop::class)
     override fun setManualFocus(distance: Float) {
+        focusLocked = false
+        lockedFocusDistance = null
+        focusRestorePending = false
         val cam = camera ?: run { manualFocus = distance.takeIf { it >= 0f }; return }
         try {
             val c2 = Camera2CameraControl.from(cam.cameraControl)
@@ -445,26 +568,127 @@ class CameraXCapture(
             // Nearest focus in diopters; 0f (fixed-focus lens) leaves us at infinity, which is fine.
             val minDist = Camera2CameraInfo.from(cam.cameraInfo)
                 .getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-            c2.captureRequestOptions = CaptureRequestOptions.Builder()
+            // CameraX 1.7 made the setter return a ListenableFuture, so Kotlin
+            // no longer exposes it as a property.
+            c2.setCaptureRequestOptions(CaptureRequestOptions.Builder()
                 .setCaptureRequestOption(
                     CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
                 .setCaptureRequestOption(
                     CaptureRequest.LENS_FOCUS_DISTANCE, norm * minDist)
-                .build()
+                .build())
+            Log.i(TAG, "manual focus $norm -> ${norm * minDist} D (AF off)")
         } catch (e: Exception) { Log.e(TAG, "manualFocus: ${e.message}") }
     }
 
-    /** The camera's WIDEST advertised AE FPS range — leaves auto-exposure fully free while giving legacy
-     *  HALs the explicit range they need to not stall the analysis stream. Not a fixed-fps lock. */
-    private fun aeFpsRange(): Range<Int>? = try {
+    override fun currentFocusDistance(): Float? = lastFocusDistance
+
+    /**
+     * Apply the cached lock position. [CaptureRequest.LENS_FOCUS_DISTANCE] comes from the saved
+     * lock (or the latest capture result), so restoring a lock after a camera restart puts the
+     * lens back where it was instead of freezing it at the reboot default.
+     *
+     * LEGACY HALs ignore any non-zero focus distance, so a *restored* lock there scans once and
+     * holds the result instead (see [scanAndHoldFocus]); a fresh lock taken on the live stream
+     * still just freezes the current position by switching AF off.
+     */
+    @AndroidXOptIn(ExperimentalCamera2Interop::class)
+    private fun applyFocusLock(fromRestore: Boolean) {
+        if (fromRestore && legacyHardware && lockedFocusDistance != null) {
+            scanAndHoldFocus()
+            return
+        }
+        val cam = camera ?: return
+        try {
+            val c2 = Camera2CameraControl.from(cam.cameraControl)
+            val builder = CaptureRequestOptions.Builder()
+            val frozen = lockedFocusDistance ?: lastFocusDistance
+            if (frozen != null) {
+                // AF OFF plus the saved value is an exact freeze. Do not set a guessed distance
+                // when unavailable: AUTO holds the lens at its current position until a trigger.
+                builder.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                builder.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, frozen)
+            } else {
+                builder.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
+            }
+            c2.setCaptureRequestOptions(builder.build())
+            Log.i(TAG, "focus locked at ${frozen ?: "current position"}")
+        } catch (e: Exception) { Log.e(TAG, "focusLock: ${e.message}") }
+    }
+
+    /**
+     * LEGACY restore: run one AF scan on the fresh session and hold the result (auto-cancel
+     * disabled, so CameraX does not resume continuous AF). Mirrors the Camera1 restore path.
+     */
+    @AndroidXOptIn(ExperimentalCamera2Interop::class)
+    private fun scanAndHoldFocus() {
+        val cam = camera ?: return
+        try {
+            try { Camera2CameraControl.from(cam.cameraControl).clearCaptureRequestOptions() } catch (_: Exception) {}
+            manualFocus = null
+            val pt = SurfaceOrientedMeteringPointFactory(1f, 1f).createPoint(0.5f, 0.5f)
+            focusRestorePending = true
+            Log.i(TAG, "legacy focus restore: AF scan and hold (saved ${lockedFocusDistance} D cannot be applied directly)")
+            val future = cam.cameraControl.startFocusAndMetering(
+                FocusMeteringAction.Builder(pt, FocusMeteringAction.FLAG_AF)
+                    .disableAutoCancel()
+                    .build())
+            future.addListener({
+                focusRestorePending = false
+                try {
+                    Log.i(TAG, "legacy focus restore scan done success=${future.get().isFocusSuccessful}")
+                } catch (_: Exception) {}
+            }, main)
+        } catch (e: Exception) {
+            focusRestorePending = false
+            Log.w(TAG, "legacy focus restore: ${e.message}")
+            applyFocusLock(fromRestore = false)
+        }
+    }
+
+    /**
+     * Freeze autofocus at the lens' current position. The latest reported distance is cached so
+     * the same position can be restored after the camera is reinitialised (viewer connect, a
+     * resolution change, or an On-demand camera waking up).
+     */
+    @AndroidXOptIn(ExperimentalCamera2Interop::class)
+    override fun setFocusLock(locked: Boolean) {
+        focusLocked = locked
+        focusRestorePending = false
+        if (!locked) {
+            lockedFocusDistance = null
+            val cam = camera ?: return
+            try { Camera2CameraControl.from(cam.cameraControl).clearCaptureRequestOptions() } catch (_: Exception) {}
+            return
+        }
+        manualFocus = null
+        lockedFocusDistance = lastFocusDistance
+        applyFocusLock(fromRestore = false)
+    }
+
+    @AndroidXOptIn(ExperimentalCamera2Interop::class)
+    override fun restoreFocusLock(distance: Float?) {
+        focusLocked = true
+        manualFocus = null
+        lockedFocusDistance = distance ?: lastFocusDistance
+        applyFocusLock(fromRestore = true)
+    }
+
+    /** The advertised AE range that best matches the configured stream FPS. Preferring the tightest
+     *  containing range keeps auto-exposure from dropping to single-digit frame rates in low light. */
+    private fun targetFpsRange(): Range<Int>? = try {
         val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val want = if (front) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
         val id = logicalCameraId?.takeIf { it in cm.cameraIdList }
             ?: cm.cameraIdList.firstOrNull { cm.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == want }
             ?: cm.cameraIdList.first()
-        cm.getCameraCharacteristics(id).get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-            ?.maxWithOrNull(compareBy({ it.upper - it.lower }, { it.upper }))
-    } catch (e: Exception) { Log.e(TAG, "aeRange: ${e.message}"); null }
+        val advertised = cm.getCameraCharacteristics(id)
+            .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?.map { FpsRange(it.lower, it.upper) }
+            .orEmpty()
+        CaptureFps.select(advertised, requestedFps)?.let { Range(it.lower, it.upper) }
+    } catch (e: Exception) { Log.e(TAG, "fpsRange: ${e.message}"); null }
 
     override fun stop() {
         ready = false
@@ -477,6 +701,19 @@ class CameraXCapture(
 
     companion object {
         private const val TAG = "CameraXCapture"
+
+        /**
+         * Physical camera IDs (logical:physical tokens) only exist from API 28, where
+         * [Camera2Interop.Extender.setPhysicalCameraId] becomes available too. Older devices
+         * never provide one, so skipping the call keeps the legacy path unchanged.
+         */
+        @AndroidXOptIn(ExperimentalCamera2Interop::class)
+        private fun Camera2Interop.Extender<*>.setPhysicalCameraIdIfSupported(id: String?) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                id?.let { setPhysicalCameraId(it) }
+            }
+        }
+
         /** Give a full-res takePicture this long before falling back to the analysis frame. */
         private const val CAPTURE_TIMEOUT_MS = 4_000L
         /** Analysis-frame fallback is only served if the cached frame is at most this old. */

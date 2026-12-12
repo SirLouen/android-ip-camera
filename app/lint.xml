@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<lint>
+    <!--
+      bcpkix (bundled with BouncyCastle) contains a permissive trust manager used by its
+      own test helpers. The app never installs it as the platform trust manager, and the
+      warning points inside the dependency JAR rather than at our code.
+    -->
+    <issue id="TrustAllX509TrustManager">
+        <ignore regexp="bcpkix-jdk18on-.*\.jar" />
+        <!-- Commons Net ships a trust-all manager for its own FTPS test helpers; the app's
+             FTPSClient uses the platform default context. -->
+        <ignore regexp="commons-net-.*\.jar" />
+    </issue>
+
+    <!--
+      AndroidX Lifecycle ships lint checks compiled against an older lint API, so the
+      current Android Gradle Plugin skips its two lifecycle-specific checks. This is a
+      library/toolchain mismatch, not a finding in this project; the rest of lint runs.
+    -->
+    <issue id="ObsoleteLintCustomCheck">
+        <ignore regexp=".*lifecycle-runtime.*lint\.jar" />
+    </issue>
+
+    <!--
+      LiteRT 2.0.0 through 2.4.x pull com.google.android.play:ai-delivery, which
+      brings Play Core and Play services into the APK. Stay on 1.4.2 until 2.5.0
+      publishes the Play-free artifacts; see .github/dependabot.yml. Only suppress
+      those blocked versions so a 2.5.0+ release still surfaces here.
+    -->
+    <issue id="NewerVersionAvailable">
+        <ignore regexp="com\.google\.ai\.edge\.litert:litert.*2\.[0-4]\." />
+        <!-- CameraX 1.7 deprecates the Camera2 interop API used by the app; see
+             the version note in app/build.gradle and the Dependabot ignore. -->
+        <ignore regexp="androidx\.camera:.*1\.7\.0" />
+        <!-- androidx.core 1.19 requires compileSdk 37; 1.18 is the newest
+             release that works with the current compileSdk 36. -->
+        <ignore regexp="androidx\.core:core(-ktx)?.*1\.19\." />
+    </issue>
+
+</lint>

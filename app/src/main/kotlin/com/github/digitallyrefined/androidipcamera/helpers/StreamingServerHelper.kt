@@ -3,7 +3,6 @@ package com.github.digitallyrefined.androidipcamera.helpers
 import android.content.Context
 import android.Manifest
 import android.content.pm.PackageManager
-import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioAttributes
@@ -17,6 +16,7 @@ import android.os.Looper
 import android.util.Base64
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import androidx.preference.PreferenceManager
 import com.github.digitallyrefined.androidipcamera.helpers.SecureStorage
 import kotlinx.coroutines.CoroutineScope
@@ -47,6 +47,79 @@ import java.util.concurrent.CopyOnWriteArrayList
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** Snapshot of the service state that the HTTP server cannot observe directly. */
+data class LiveStatus(
+    val cameraActive: Boolean = false,
+    val recording: Boolean = false,
+    val mode: String = "off",
+    val rtspClients: Int = 0,
+)
+
+/**
+ * Builds the body returned by every control route. `streaming` is the legacy name for the gate and
+ * is kept as an alias while clients migrate; `cameraActive` reports whether the camera is actually
+ * running, so On-demand with no viewers is enabled but not active.
+ */
+internal fun streamingStatusJson(
+    streamingEnabled: Boolean,
+    live: LiveStatus,
+    mjpegClients: Int,
+    h264Clients: Int,
+    audioClients: Int,
+): String = JSONObject().apply {
+    put("streamingEnabled", streamingEnabled)
+    // Deprecated: mirrors streamingEnabled until the legacy key is removed.
+    put("streaming", streamingEnabled)
+    put("cameraActive", live.cameraActive)
+    put("viewers", JSONObject().apply {
+        put("mjpeg", mjpegClients)
+        put("h264", h264Clients)
+        put("audio", audioClients)
+        put("rtsp", live.rtspClients)
+        put("total", mjpegClients + h264Clients + audioClients + live.rtspClients)
+    })
+    put("recording", live.recording)
+    put("mode", live.mode)
+}.toString()
+
+/**
+ * Routes a view-only account may use. Everything else is refused before it can reach a handler,
+ * so a viewer cannot change server settings, recordings or any other shared state. The root page
+ * is matched without a query string: all `/?key=value` requests are control commands.
+ */
+private val VIEW_ONLY_ALLOWED_PATHS = setOf(
+    "/ui/strings.json",
+    "/info.json",
+    "/video/mjpeg",
+    "/video/h264",
+    "/audio",
+    "/audio/raw",
+    "/record/status",
+)
+
+internal fun viewOnlyAllowsRequest(httpMethod: String, uri: String): Boolean {
+    val path = uri.substringBefore('?')
+
+    // Recordings may be browsed, played and downloaded. HEAD is needed for byte-range media
+    // probes; DELETE is refused here and again inside FileManager.
+    val isFileRoute = path == "/files" || path == "/files.json" || path.startsWith("/files/")
+    if (isFileRoute) {
+        return when {
+            path == "/files.json" -> httpMethod == "GET" // ?dir=... selects the folder
+            path == "/files" -> httpMethod == "GET"
+            httpMethod == "GET" || httpMethod == "HEAD" -> true
+            else -> false
+        }
+    }
+
+    if (httpMethod != "GET") return false
+    if (uri == "/" || uri == "") return true
+    // Snapshot may carry a read-only ?camera=<id> selector.
+    if (path == "/video/snapshot") return true
+    if (uri.contains("?")) return false
+    return path in VIEW_ONLY_ALLOWED_PATHS
+}
+
 class StreamingServerHelper(
     private val context: Context,
     private val streamPort: Int = 4444,
@@ -60,6 +133,22 @@ class StreamingServerHelper(
     private val onRecordStart: () -> Triple<Boolean, String, String> = { Triple(false, "503 Service Unavailable", """{"error":"unavailable"}""") },
     private val onRecordStop: () -> Triple<Boolean, String, String> = { Triple(false, "409 Conflict", """{"error":"not_recording"}""") },
     private val onRecordStatus: () -> String = { """{"recording":false}""" },
+    /** Frame size the running H.264 encoder is producing, or null while the camera is idle. */
+    private val actualStreamSize: () -> Pair<Int, Int>? = { null },
+    /** Capture backend currently owning the camera ("camerax"/"camera1"), or null while idle. */
+    private val activeCaptureApi: () -> String? = { null },
+    /**
+     * True while any camera session is opening, running or closing. Opening Camera1 from
+     * `/info.json` to enumerate preview sizes evicts the active session on single-HAL devices,
+     * so that probe is skipped whenever the service holds the camera.
+     */
+    private val cameraBusy: () -> Boolean = { false },
+    /** True while the night profile is intentionally served from the live video stream. */
+    private val nightProfileLiveVideo: () -> Boolean = { false },
+    /** API 33+ flash strength ceiling for the selected camera, or null when unsupported. */
+    private val torchStrengthMaxLevel: () -> Int? = { null },
+    /** Live camera/recording state owned by the service; the HTTP viewer counts stay in this helper. */
+    private val liveStatus: () -> LiveStatus = { LiveStatus() },
     private val onStreamingEnabledChanged: (Boolean) -> Unit = {}
 ) {
     data class Client(
@@ -86,6 +175,14 @@ class StreamingServerHelper(
     private var serverJob: Job? = null
     @Volatile
     private var isStarting = false
+    /**
+     * True while the service wants the listener up. Stays set across failed binds so the watchdog
+     * keeps retrying, and is cleared only by an explicit stop.
+     */
+    @Volatile
+    private var keepRunning = false
+    /** Watches for a listener that is missing or no longer accepting and brings it back. */
+    private var watchdogJob: Job? = null
     private val clients = CopyOnWriteArrayList<Client>()
     private val h264Clients = CopyOnWriteArrayList<Client>()  // raw H.264 (/h264) viewers
     private val audioClients = CopyOnWriteArrayList<Socket>()
@@ -115,6 +212,8 @@ class StreamingServerHelper(
     private val MAX_AUTHENTICATED_CONNECTION_DURATION_MS = 24 * 60 * 60 * 1000L // 24 hours for authenticated users
     private val CONNECTION_READ_TIMEOUT_MS = 30 * 1000 // 30 seconds read timeout
     private val SOCKET_TIMEOUT_MS = 60_000 // 60 seconds socket timeout
+    /** Short blocking-read timeout used to notice a streaming client's EOF promptly. */
+    private val STREAM_READ_PROBE_TIMEOUT_MS = 5_000
     /** Disconnect streaming clients whose writes have not completed within this window. */
     private val STALE_WRITE_TIMEOUT_MS = 15_000L
     private val CONNECTION_CLEANUP_INTERVAL_MS = 60_000L
@@ -122,6 +221,8 @@ class StreamingServerHelper(
     private val PREF_STREAMING_ENABLED = "streaming_enabled"
     /** Wait before restarting a server whose accept loop ended on its own — see scheduleServerRestart. */
     private val SERVER_RESTART_DELAY_MS = 5_000L
+    /** How often the watchdog verifies the listener is still alive, which catches failed binds too. */
+    private val SERVER_WATCHDOG_INTERVAL_MS = 30_000L
     /** Hard cap on the whole /video/snapshot request (snapshot() is already internally bounded). */
     private val SNAPSHOT_TOTAL_WAIT_MS = 14_000L
     private val SNAPSHOT_MAX_ATTEMPTS = 3
@@ -173,16 +274,30 @@ class StreamingServerHelper(
      * otherwise an established MJPEG connection would keep the camera open indefinitely and "off"
      * would only apply to whoever connected next.
      */
-    private fun setStreamingEnabled(enabled: Boolean) {
-        PreferenceManager.getDefaultSharedPreferences(context).edit()
-            .putBoolean(PREF_STREAMING_ENABLED, enabled).apply()
+    fun setStreamingEnabled(enabled: Boolean) {
+        PreferenceManager.getDefaultSharedPreferences(context).edit {
+            putBoolean(PREF_STREAMING_ENABLED, enabled)
+        }
         onLog(if (enabled) "Streaming enabled" else "Streaming disabled")
         if (!enabled) closeClientConnection()
         onStreamingEnabledChanged(enabled)
     }
 
     /**
-     * Brings the server back after the accept loop ended without anyone asking it to.
+     * Body shared by every control route. `streaming` is the legacy name for the gate and is
+     * kept as an alias while clients migrate; `cameraActive` reports whether the camera is actually
+     * running, so On-demand with no viewers is enabled but not active.
+     */
+    private fun statusJson(): String = streamingStatusJson(
+        streamingEnabled = isStreamingEnabled(),
+        live = liveStatus(),
+        mjpegClients = clients.size,
+        h264Clients = h264Clients.size,
+        audioClients = audioClients.size,
+    )
+
+    /**
+     * Brings the server back after it ended without anyone asking it to.
      *
      * The failure this exists for is silent: the service keeps running with its foreground
      * notification and the camera still available, but the port is dead, so nothing on the device
@@ -190,22 +305,59 @@ class StreamingServerHelper(
      * recovery path — the activity only starts the server when it binds, so an app left running in
      * the background stays dead until it is force-stopped and relaunched by hand.
      *
-     * A single delayed attempt is enough to keep retrying: if the restart also fails, its own
-     * accept loop ends the same way and schedules the next one, so this backs off at a fixed
-     * interval for as long as the failure lasts.
+     * This also runs when the listener never managed to bind (interface not up yet after a boot,
+     * port still held by the old process, certificate not ready). Each failed attempt schedules
+     * the next one for as long as [keepRunning] stays set, so a transient failure self-heals.
      */
     private fun scheduleServerRestart(generation: Long) {
         CoroutineScope(Dispatchers.IO).launch {
             kotlinx.coroutines.delay(SERVER_RESTART_DELAY_MS)
-            val stillStopped = synchronized(this@StreamingServerHelper) { generation == serverGeneration }
-            if (!stillStopped) return@launch  // something already restarted it
-            onLog("Server ended unexpectedly, restarting")
-            startStreamingServer()
+            val stillStopped = synchronized(this@StreamingServerHelper) {
+                generation == serverGeneration && keepRunning
+            }
+            if (!stillStopped) return@launch  // something already restarted it, or it was stopped
+            onLog("Server not listening, restarting")
+            startStreamingServer(notify = false)
         }
     }
 
+    /** True while the listener is bound and its accept loop is alive. */
+    fun isListening(): Boolean = synchronized(this) {
+        serverSocket?.let { !it.isClosed } == true && serverJob?.isActive == true
+    }
+
+    /**
+     * Keeps a low-frequency eye on [isListening]. [scheduleServerRestart] handles the fast path
+     * right after an accept loop ends; this catches everything else, especially a start that
+     * failed before it ever published a socket (then no loop existed to schedule a retry).
+     */
+    private fun ensureWatchdog() {
+        synchronized(this) {
+            if (watchdogJob?.isActive == true) return
+            watchdogJob = CoroutineScope(Dispatchers.IO).launch {
+                while (isActive) {
+                    kotlinx.coroutines.delay(SERVER_WATCHDOG_INTERVAL_MS)
+                    if (!keepRunning) continue
+                    val down = synchronized(this@StreamingServerHelper) {
+                        !isStarting && !isListeningLocked()
+                    }
+                    if (!down) continue
+                    onLog("HTTP server watchdog: listener is down, restarting")
+                    startStreamingServer(notify = false)
+                }
+            }
+        }
+    }
+
+    /** [isListening] body, for callers already holding the helper lock. */
+    private fun isListeningLocked(): Boolean =
+        serverSocket?.let { !it.isClosed } == true && serverJob?.isActive == true
+
     fun stopServer() {
         synchronized(this) {
+            keepRunning = false
+            watchdogJob?.cancel()
+            watchdogJob = null
             serverGeneration++
             isStarting = false
             serverJob?.cancel()
@@ -282,7 +434,14 @@ class StreamingServerHelper(
         }
     }
 
-    fun startStreamingServer() {
+    /**
+     * Starts the HTTP(S) listener (idempotent) and keeps it supervised until [stopServer] or
+     * [stopStreamingServer]. [notify] is false for watchdog restarts so a retry loop does not
+     * keep toasting "Server starting..." on the phone.
+     */
+    fun startStreamingServer(notify: Boolean = true) {
+        keepRunning = true
+        ensureWatchdog()
         val generation: Long
         // Prevent concurrent starts
         synchronized(this) {
@@ -301,7 +460,7 @@ class StreamingServerHelper(
         }
 
         // Show toast when starting server
-        Handler(Looper.getMainLooper()).post {
+        if (notify) Handler(Looper.getMainLooper()).post {
             Toast.makeText(context, "Server starting...", Toast.LENGTH_SHORT).show()
         }
 
@@ -343,9 +502,6 @@ class StreamingServerHelper(
         synchronized(this) {
               serverJob = CoroutineScope(Dispatchers.IO).launch {
               var localServerSocket: ServerSocket? = null
-              // Only set once the socket is live and published, so a server that never managed to
-              // bind (bad certificate, port in use) is not retried forever by the supervisor below.
-              var serverWasPublished = false
               try {
                   val prefs = PreferenceManager.getDefaultSharedPreferences(context)
                   val port = prefs.getString("server_port", null)?.toIntOrNull()?.takeIf { it in 1..65535 } ?: streamPort
@@ -365,6 +521,9 @@ class StreamingServerHelper(
                                   "Certificate error: ${e.message}"
                           }
                           Toast.makeText(context, errorMsg, Toast.LENGTH_LONG).show()
+                          // Retrying cannot fix a certificate problem, so stop the supervisor from
+                          // looping until the user changes the certificate settings.
+                          keepRunning = false
                       }
                       return@launch
                   }
@@ -374,7 +533,9 @@ class StreamingServerHelper(
                   } catch (e: Exception) {
                       Handler(Looper.getMainLooper()).post {
                           onLog("CRITICAL: Failed to create server: ${e.message}")
-                          Toast.makeText(context, "Failed to start server: ${e.message}", Toast.LENGTH_LONG).show()
+                          if (notify) {
+                              Toast.makeText(context, "Failed to start server: ${e.message}", Toast.LENGTH_LONG).show()
+                          }
                       }
                       return@launch
                   }
@@ -388,13 +549,12 @@ class StreamingServerHelper(
                   }
                   if (!published) return@launch
 
-                  serverWasPublished = true
                   onLog("Server started on port $port (${if (tlsConfig != null) "HTTPS" else "HTTP"})")
                   // Clear the starting flag now that server is running
                   synchronized(this@StreamingServerHelper) {
                       if (generation == serverGeneration) isStarting = false
                   }
-                  Handler(Looper.getMainLooper()).post {
+                  if (notify) Handler(Looper.getMainLooper()).post {
                       Toast.makeText(context, "Server started", Toast.LENGTH_SHORT).show()
                   }
                   var lastConnectionCleanupMs = 0L
@@ -406,7 +566,7 @@ class StreamingServerHelper(
                               lastConnectionCleanupMs = now
                           }
                           val socket = createdServerSocket.accept()
-                          val clientIp = socket.inetAddress.hostAddress
+                          val clientIp = socket.inetAddress.hostAddress ?: "unknown"
 
                           // Handle each connection in a separate coroutine to avoid blocking the accept loop
                           CoroutineScope(Dispatchers.IO).launch {
@@ -439,11 +599,12 @@ class StreamingServerHelper(
                       if (serverSocket === localServerSocket) serverSocket = null
                       if (generation == serverGeneration) isStarting = false
                       // stopServer() and every new start bump serverGeneration. If it is still
-                      // ours, nobody asked this loop to end — the socket was closed underneath it
-                      // or an exception escaped — and nothing else will bring the server back.
+                      // ours, nobody asked this loop to end — the socket was closed underneath it,
+                      // an exception escaped, or it never managed to bind — and nothing else will
+                      // bring the server back.
                       generation == serverGeneration
                   }
-                  if (serverWasPublished && endedOnItsOwn) scheduleServerRestart(generation)
+                  if (endedOnItsOwn && keepRunning) scheduleServerRestart(generation)
               }
             }
         }
@@ -480,10 +641,15 @@ class StreamingServerHelper(
             val secureStorage = SecureStorage(context)
             val rawUsername = secureStorage.getSecureString(SecureStorage.KEY_USERNAME, "") ?: ""
             val rawPassword = secureStorage.getSecureString(SecureStorage.KEY_PASSWORD, "") ?: ""
+            val rawViewOnlyUsername =
+                secureStorage.getSecureString(SecureStorage.KEY_VIEW_ONLY_USERNAME, "") ?: ""
+            val rawViewOnlyPassword =
+                secureStorage.getSecureString(SecureStorage.KEY_VIEW_ONLY_PASSWORD, "") ?: ""
 
             // Check if authentication is enabled
             val prefs = PreferenceManager.getDefaultSharedPreferences(context)
             val enableAuth = prefs.getBoolean("enable_auth", true)
+            val viewOnlyEnabled = prefs.getBoolean("view_only_enabled", false)
 
             // Validate stored credentials if auth is enabled
             val username = if (enableAuth) {
@@ -492,7 +658,17 @@ class StreamingServerHelper(
                 null
             }
             val password = if (enableAuth) {
-                InputValidator.validateAndSanitizePassword(rawPassword)
+                InputValidator.validatePassword(rawPassword)
+            } else {
+                null
+            }
+            val viewOnlyUsername = if (enableAuth && viewOnlyEnabled) {
+                InputValidator.validateAndSanitizeUsername(rawViewOnlyUsername)
+            } else {
+                null
+            }
+            val viewOnlyPassword = if (enableAuth && viewOnlyEnabled) {
+                InputValidator.validatePassword(rawViewOnlyPassword)
             } else {
                 null
             }
@@ -501,12 +677,11 @@ class StreamingServerHelper(
                 if (username == null || password == null || username.isEmpty() || password.isEmpty()) {
                     // CRITICAL: No valid credentials configured - reject all connections
                     recordFailedAttempt(clientIp)
-                    writer.print("HTTP/1.1 403 Forbidden\r\n")
-                    writer.print("Content-Type: text/plain\r\n")
-                    writer.print("Connection: close\r\n\r\n")
-                    writer.print("SECURITY ERROR: Authentication credentials not properly configured.\r\n")
-                    writer.print("Configure username and password in app settings.\r\n")
-                    writer.flush()
+                    writeFixedResponse(
+                        writer, outputStream, "403 Forbidden", "text/plain",
+                        "SECURITY ERROR: Authentication credentials not properly configured.\r\n" +
+                                "Configure username and password in app settings.\r\n"
+                    )
                     socket.close()
                     onLog("SECURITY: Connection rejected - authentication credentials not configured")
                     return
@@ -518,7 +693,7 @@ class StreamingServerHelper(
             var line: String?
             while (reader.readLine().also { line = it } != null) {
                 if (line.isNullOrEmpty()) break
-                headers.add(line!!)
+                headers.add(line)
             }
 
             // SECURITY: Require Basic Authentication header for all requests (when auth is enabled)
@@ -533,25 +708,27 @@ class StreamingServerHelper(
                 name.equals("Authorization", ignoreCase = true) && value.startsWith("Basic ", ignoreCase = true)
             }
 
+            var isViewOnly = false
             if (enableAuth) {
                 if (authHeaderPair == null) {
                     // Rate limiting ONLY applies to unauthenticated requests
                     if (isRateLimited(clientIp)) {
-                        writer.print("HTTP/1.1 429 Too Many Requests\r\n")
-                        writer.print("Retry-After: 30\r\n") // Reduced to 30 seconds for unauthenticated
-                        writer.print("Connection: close\r\n\r\n")
-                        writer.flush()
+                        writeFixedResponse(
+                            writer, outputStream, "429 Too Many Requests", null,
+                            "Too Many Requests. Retry after 30 seconds or restart the app.\r\n",
+                            "Retry-After: 30\r\n" // Reduced to 30 seconds for unauthenticated
+                        )
                         socket.close()
                         onLog("SECURITY: Rate limited unauthenticated request from $clientIp")
                         Thread.sleep(100)
                         return
                     }
                     recordFailedAttempt(clientIp)
-                    writer.print("HTTP/1.1 401 Unauthorized\r\n")
-                    writer.print("WWW-Authenticate: Basic realm=\"Android IP Camera\"\r\n")
-                    writer.print("Connection: close\r\n\r\n")
-                    writer.print("Unauthorized. Check username and password in the app settings.\r\n")
-                    writer.flush()
+                    writeFixedResponse(
+                        writer, outputStream, "401 Unauthorized", "text/plain",
+                        "Unauthorized. Check username and password in the app settings.\r\n",
+                        "WWW-Authenticate: Basic realm=\"Android IP Camera\"\r\n"
+                    )
                     socket.close()
                     return
                 }
@@ -564,46 +741,78 @@ class StreamingServerHelper(
                 } catch (e: IllegalArgumentException) {
                     // Malformed base64
                     if (isRateLimited(clientIp)) {
-                        writer.print("HTTP/1.1 429 Too Many Requests\r\n")
-                        writer.print("Retry-After: 30\r\n")
-                        writer.print("Connection: close\r\n\r\n")
-                        writer.flush()
+                        writeFixedResponse(
+                            writer, outputStream, "429 Too Many Requests", null,
+                            ByteArray(0), "Retry-After: 30\r\n"
+                        )
                         socket.close()
                         onLog("SECURITY: Rate limited malformed auth attempt from $clientIp")
                         Thread.sleep(100)
                         return
                     }
                     recordFailedAttempt(clientIp)
-                    writer.print("HTTP/1.1 401 Unauthorized\r\n")
-                    writer.print("Connection: close\r\n\r\n")
-                    writer.print("Unauthorized. Check username and password in the app settings.\r\n")
-                    writer.flush()
+                    writeFixedResponse(
+                        writer, outputStream, "401 Unauthorized", "text/plain",
+                        "Unauthorized. Check username and password in the app settings.\r\n"
+                    )
                     socket.close()
                     onLog("SECURITY: Failed authentication attempt from $clientIp (malformed base64)")
                     return
                 }
 
-                if (providedAuth != "$username:$password") {
+                val adminCredentials = "$username:$password"
+                // A view-only login may read the stream but never change shared server state.
+                // Require a complete, valid pair and never treat the admin pair as view-only.
+                val viewOnlyCredentials = if (
+                    viewOnlyUsername != null && viewOnlyUsername.isNotEmpty() &&
+                    viewOnlyPassword != null && viewOnlyPassword.isNotEmpty()
+                ) {
+                    "$viewOnlyUsername:$viewOnlyPassword"
+                } else {
+                    null
+                }
+
+                if (providedAuth == adminCredentials) {
+                    isViewOnly = false
+                } else if (
+                    viewOnlyCredentials != null &&
+                    viewOnlyCredentials != adminCredentials &&
+                    providedAuth == viewOnlyCredentials
+                ) {
+                    isViewOnly = true
+                } else {
                     // Rate limiting ONLY applies to failed authentication attempts
                     if (isRateLimited(clientIp)) {
-                        writer.print("HTTP/1.1 429 Too Many Requests\r\n")
-                        writer.print("Retry-After: 30\r\n") // Reduced to 30 seconds for failed auth
-                        writer.print("Connection: close\r\n\r\n")
-                        writer.flush()
+                        writeFixedResponse(
+                            writer, outputStream, "429 Too Many Requests", null,
+                            ByteArray(0), "Retry-After: 30\r\n" // Reduced to 30 seconds for failed auth
+                        )
                         socket.close()
                         onLog("SECURITY: Rate limited failed auth attempt from $clientIp")
                         Thread.sleep(100)
                         return
                     }
                     recordFailedAttempt(clientIp)
-                    writer.print("HTTP/1.1 401 Unauthorized\r\n")
-                    writer.print("Connection: close\r\n\r\n")
-                    writer.print("Unauthorized. Check username and password in the app settings.\r\n")
-                    writer.flush()
+                    writeFixedResponse(
+                        writer, outputStream, "401 Unauthorized", "text/plain",
+                        "Unauthorized. Check username and password in the app settings.\r\n"
+                    )
                     socket.close()
                     onLog("SECURITY: Failed authentication attempt from $clientIp")
                     return
                 }
+            }
+
+            // Reject view-only callers before the route handlers: even a read-looking query on
+            // `/` is a control command, and recordings/files/control endpoints are admin-only.
+            if (isViewOnly && !viewOnlyAllowsRequest(httpMethod, uri)) {
+                writeFixedResponse(
+                    writer, outputStream, "403 Forbidden", "text/plain",
+                    "Forbidden: view-only users can only watch the stream.\r\n"
+                )
+                try { socket.close() } catch (_: Exception) {}
+                onLog("SECURITY: View-only user denied $httpMethod $path")
+                return
             }
 
             // Handle Control UI and Commands
@@ -613,13 +822,31 @@ class StreamingServerHelper(
                 } catch (e: Exception) {
                     "<html><body>Error loading interface.</body></html>"
                 }
+                // Tell the page to hide every admin control before its own script runs, avoiding
+                // a flash of settings the viewer cannot use. /info.json repeats the flag.
+                val page = if (isViewOnly) {
+                    htmlResponse.replace(
+                        "</head>",
+                        "<script>window.__VIEW_ONLY__=true;" +
+                            "document.documentElement.classList.add('view-only');</script></head>"
+                    )
+                } else {
+                    htmlResponse
+                }
 
-                writer.print("HTTP/1.1 200 OK\r\n")
-                writer.print("Content-Type: text/html\r\n")
-                writer.print("Connection: close\r\n\r\n")
-                writer.print(htmlResponse)
-                writer.flush()
-                socket.close()
+                writeFixedResponse(writer, outputStream, "200 OK", "text/html; charset=utf-8", page)
+                try { socket.close() } catch (_: Exception) {}
+                return
+            }
+
+            // Localized strings for the web control panel. The asset is chosen from the app's
+            // current locale, so the page follows the Android language settings.
+            if (path == "/ui/strings.json") {
+                writeFixedResponse(
+                    writer, outputStream, "200 OK", "application/json; charset=utf-8",
+                    UiStrings.json(context), "Cache-Control: no-store\r\n"
+                )
+                try { socket.close() } catch (_: Exception) {}
                 return
             }
 
@@ -633,15 +860,15 @@ class StreamingServerHelper(
                     "/control/stop" -> setStreamingEnabled(false)
                     "/control/status" -> {}
                     else -> {
-                        writer.print("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
-                        writer.flush()
+                        writeFixedResponse(writer, outputStream, "404 Not Found", null, ByteArray(0))
                         try { socket.close() } catch (_: Exception) {}
                         return
                     }
                 }
-                writer.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n")
-                writer.print("{\"streaming\":${isStreamingEnabled()}}")
-                writer.flush()
+                writeFixedResponse(
+                    writer, outputStream, "200 OK", "application/json",
+                    statusJson()
+                )
                 try { socket.close() } catch (_: Exception) {}
                 return
             }
@@ -649,9 +876,10 @@ class StreamingServerHelper(
             if (!isStreamingEnabled() &&
                 (path.startsWith("/video") || path == "/audio" || path == "/audio/raw" || path == "/audio/upload")
             ) {
-                writer.print("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n")
-                writer.print("Streaming is disabled. POST /control/start to re-enable.\r\n")
-                writer.flush()
+                writeFixedResponse(
+                    writer, outputStream, "503 Service Unavailable", "text/plain",
+                    "Streaming is disabled. POST /control/start to re-enable.\r\n"
+                )
                 try { socket.close() } catch (_: Exception) {}
                 return
             }
@@ -686,9 +914,10 @@ class StreamingServerHelper(
                     writer.print("Connection: close\r\n\r\n")
                     writer.flush(); outputStream.write(jpeg); outputStream.flush()
                 } else {
-                    writer.print("HTTP/1.1 503 Service Unavailable\r\n")
-                    writer.print("Content-Type: text/plain\r\n")
-                    writer.print("Cache-Control: no-store\r\nConnection: close\r\n\r\nno frame"); writer.flush()
+                    writeFixedResponse(
+                        writer, outputStream, "503 Service Unavailable", "text/plain",
+                        "no frame", "Cache-Control: no-store\r\n"
+                    )
                 }
                 try { socket.close() } catch (_: Exception) {}
                 return
@@ -697,39 +926,30 @@ class StreamingServerHelper(
             // ---- Recording endpoints ----
             if (path == "/record/start" && requestParts[0] == "POST") {
                 val (_, status, json) = onRecordStart()
-                writer.print("HTTP/1.1 $status\r\n")
-                writer.print("Content-Type: application/json\r\n")
-                writer.print("Connection: close\r\n\r\n")
-                writer.print(json)
-                writer.flush()
+                writeFixedResponse(writer, outputStream, status, "application/json", json)
                 try { socket.close() } catch (_: Exception) {}
                 return
             }
 
             if (path == "/record/stop" && requestParts[0] == "POST") {
                 val (_, status, json) = onRecordStop()
-                writer.print("HTTP/1.1 $status\r\n")
-                writer.print("Content-Type: application/json\r\n")
-                writer.print("Connection: close\r\n\r\n")
-                writer.print(json)
-                writer.flush()
+                writeFixedResponse(writer, outputStream, status, "application/json", json)
                 try { socket.close() } catch (_: Exception) {}
                 return
             }
 
             if (path == "/record/status") {
                 val json = onRecordStatus()
-                writer.print("HTTP/1.1 200 OK\r\n")
-                writer.print("Content-Type: application/json\r\n")
-                writer.print("Connection: close\r\n\r\n")
-                writer.print(json)
-                writer.flush()
+                writeFixedResponse(writer, outputStream, "200 OK", "application/json", json)
                 try { socket.close() } catch (_: Exception) {}
                 return
             }
 
             // ---- Recorded files endpoints (Movies/AndroidIPCamera or the custom folder) ----
-            if (fileManager.handleRequest(httpMethod, path, uri, headers, writer, outputStream)) {
+            if (fileManager.handleRequest(
+                    httpMethod, path, uri, headers, writer, outputStream, readOnly = isViewOnly
+                )
+            ) {
                 try { socket.close() } catch (_: Exception) {}
                 return
             }
@@ -746,9 +966,8 @@ class StreamingServerHelper(
                     } catch (e: Exception) {
                         onLog("Error resetting camera prefs for $resetId: ${e.message}")
                     }
-                    writer.print("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nOK")
-                    writer.flush()
-                    socket.close()
+                    writeFixedResponse(writer, outputStream, "200 OK", "text/plain", "OK")
+                    try { socket.close() } catch (_: Exception) {}
                     return
                 }
 
@@ -756,19 +975,17 @@ class StreamingServerHelper(
                     if (key == "ts") return@forEach
                     onControlCommand(key, value, ts)
                 }
-                writer.print("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nOK")
-                writer.flush()
-                socket.close()
+                writeFixedResponse(writer, outputStream, "200 OK", "text/plain", "OK")
+                try { socket.close() } catch (_: Exception) {}
                 return
             }
 
             if (path == "/audio" || path == "/audio/raw") {
                 if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                    writer.print("HTTP/1.1 403 Forbidden\r\n")
-                    writer.print("Content-Type: text/plain\r\n")
-                    writer.print("Connection: close\r\n\r\n")
-                    writer.print("Microphone permission not granted.\r\n")
-                    writer.flush()
+                    writeFixedResponse(
+                        writer, outputStream, "403 Forbidden", "text/plain",
+                        "Microphone permission not granted.\r\n"
+                    )
                     try { socket.close() } catch (_: Exception) {}
                     return
                 }
@@ -802,7 +1019,7 @@ class StreamingServerHelper(
                     // UNPROCESSED is a hint; many HALs (especially on API 24-28) don't
                     // implement it and the AudioRecord ctor throws IllegalArgumentException.
                     // Fall back to the plain MIC source in that case.
-                    val audioRecord = if (rawAudio && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    val audioRecord = if (rawAudio) {
                         try {
                             AudioRecord(
                                 MediaRecorder.AudioSource.UNPROCESSED,
@@ -885,20 +1102,18 @@ class StreamingServerHelper(
                         }
                     }
                 } catch (sec: SecurityException) {
-                    writer.print("HTTP/1.1 403 Forbidden\r\n")
-                    writer.print("Content-Type: text/plain\r\n")
-                    writer.print("Connection: close\r\n\r\n")
-                    writer.print("Microphone permission not granted.\r\n")
-                    writer.flush()
+                    writeFixedResponse(
+                        writer, outputStream, "403 Forbidden", "text/plain",
+                        "Microphone permission not granted.\r\n"
+                    )
                     try { socket.close() } catch (_: Exception) {}
                 } catch (e: Exception) {
                     onLog("Audio stream error: ${e.message}")
                     try {
-                        writer.print("HTTP/1.1 500 Internal Server Error\r\n")
-                        writer.print("Content-Type: text/plain\r\n")
-                        writer.print("Connection: close\r\n\r\n")
-                        writer.print("Audio streaming failed.\r\n")
-                        writer.flush()
+                        writeFixedResponse(
+                            writer, outputStream, "500 Internal Server Error", "text/plain",
+                            "Audio streaming failed.\r\n"
+                        )
                     } catch (_: Exception) {
                     } finally {
                         try { socket.close() } catch (_: Exception) {}
@@ -928,15 +1143,15 @@ class StreamingServerHelper(
             }
 
             if (path == "/info.json") {
-                val info = buildDeviceInfo()
-                writer.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n")
-                writer.print(info.toJsonString()); writer.flush()
+                val info = buildDeviceInfo(viewOnly = isViewOnly)
+                writeFixedResponse(writer, outputStream, "200 OK", "application/json", info.toJsonString())
                 try { socket.close() } catch (_: Exception) {}
                 return
             }
 
             if (path == "/video/h264") {
-                // Raw Annex-B H.264 elementary stream (hardware-encoded). Browser plays via jMuxer.
+                // Raw Annex-B H.264 elementary stream (hardware-encoded). The web UI decodes it
+                // with WebCodecs when TLS is enabled; media players can consume it directly.
                 if (handleMaxH264Clients(socket, isAuthenticated = enableAuth)) return
                 writer.print("HTTP/1.1 200 OK\r\n")
                 writer.print("Connection: keep-alive\r\n")
@@ -954,11 +1169,7 @@ class StreamingServerHelper(
                 }
                 onClientConnected()  // starts camera + encoder
                 try {
-                    while (socket.isConnected && !socket.isClosed) {
-                        if (reader.ready()) { if (reader.readLine() == null) break }
-                        Thread.sleep(1000)
-                    }
-                } catch (_: Exception) {
+                    awaitStreamClientClose(socket, reader)
                 } finally {
                     removeH264Client(client)
                 }
@@ -991,29 +1202,15 @@ class StreamingServerHelper(
                 }
                 onClientConnected()
 
-                // Keep connection alive - frames will be sent from MainActivity.processImage()
-                // Wait for connection to close or be removed
+                // Keep connection alive - frames are written by [MjpegStreamingEncoder]. Wait for
+                // the client to close so the camera can be released as soon as the last one leaves.
                 try {
-                    // Read from socket to detect when client disconnects
-                    while (socket.isConnected && !socket.isClosed) {
-                        // Check if socket has data (client disconnect will cause exception)
-                        if (reader.ready()) {
-                            val line = reader.readLine()
-                            if (line == null) break // Client disconnected
-                        }
-                        Thread.sleep(1000) // Check every second
-                    }
-                } catch (e: IOException) {
-                    // Client disconnected
+                    awaitStreamClientClose(socket, reader)
                 } finally {
                     removeClient(client)
                 }
             } else {
-                writer.print("HTTP/1.1 404 Not Found\r\n")
-                writer.print("Content-Type: text/plain\r\n")
-                writer.print("Connection: close\r\n\r\n")
-                writer.print("Not Found\r\n")
-                writer.flush()
+                writeFixedResponse(writer, outputStream, "404 Not Found", "text/plain", "Not Found\r\n")
                 try {
                     socket.close()
                 } catch (_: Exception) {
@@ -1090,6 +1287,7 @@ class StreamingServerHelper(
         contentLength: Int?,
         chunked: Boolean
     ) {
+        val outputStream = socket.getOutputStream()
         var headersSent = false
         try {
             ensureTalkWatchdog()
@@ -1115,11 +1313,7 @@ class StreamingServerHelper(
                 completed = clean && remaining <= 0
             }
             if (completed) {
-                writer.print("HTTP/1.1 200 OK\r\n")
-                writer.print("Connection: close\r\n")
-                writer.print("Content-Type: text/plain\r\n\r\n")
-                writer.print("OK\r\n")
-                writer.flush()
+                writeFixedResponse(writer, outputStream, "200 OK", "text/plain", "OK\r\n")
                 headersSent = true
             } else {
                 onLog("Talk: packet dropped (incomplete body)")
@@ -1128,11 +1322,10 @@ class StreamingServerHelper(
             onLog("Talk upload error: ${e.message}")
             if (!headersSent) {
                 try {
-                    writer.print("HTTP/1.1 500 Internal Server Error\r\n")
-                    writer.print("Content-Type: text/plain\r\n")
-                    writer.print("Connection: close\r\n\r\n")
-                    writer.print("Talk streaming failed.\r\n")
-                    writer.flush()
+                    writeFixedResponse(
+                        writer, outputStream, "500 Internal Server Error", "text/plain",
+                        "Talk streaming failed.\r\n"
+                    )
                 } catch (_: Exception) {
                 }
             }
@@ -1280,11 +1473,12 @@ class StreamingServerHelper(
     fun handleMaxClients(socket: Socket, isAuthenticated: Boolean = false): Boolean {
         val maxAllowed = if (isAuthenticated) maxAuthenticatedClients else maxClients
         if (clients.size >= maxAllowed) {
-            socket.getOutputStream().writer().use { writer ->
-                writer.write("HTTP/1.1 503 Service Unavailable\r\n")
-                writer.write("Retry-After: 30\r\n") // 30 seconds
-                writer.write("Connection: close\r\n\r\n")
-                writer.flush()
+            val outputStream = socket.getOutputStream()
+            PrintWriter(outputStream, true).use { writer ->
+                writeFixedResponse(
+                    writer, outputStream, "503 Service Unavailable", null,
+                    ByteArray(0), "Retry-After: 30\r\n" // 30 seconds
+                )
             }
             socket.close()
             // Add small delay to prevent rapid reconnection loops
@@ -1297,11 +1491,12 @@ class StreamingServerHelper(
     fun handleMaxH264Clients(socket: Socket, isAuthenticated: Boolean = false): Boolean {
         val maxAllowed = if (isAuthenticated) maxAuthenticatedClients else maxClients
         if (h264Clients.size >= maxAllowed) {
-            socket.getOutputStream().writer().use { writer ->
-                writer.write("HTTP/1.1 503 Service Unavailable\r\n")
-                writer.write("Retry-After: 30\r\n") // 30 seconds
-                writer.write("Connection: close\r\n\r\n")
-                writer.flush()
+            val outputStream = socket.getOutputStream()
+            PrintWriter(outputStream, true).use { writer ->
+                writeFixedResponse(
+                    writer, outputStream, "503 Service Unavailable", null,
+                    ByteArray(0), "Retry-After: 30\r\n" // 30 seconds
+                )
             }
             socket.close()
             // Add small delay to prevent rapid reconnection loops
@@ -1313,28 +1508,31 @@ class StreamingServerHelper(
 
     /**
      * Reset stored per-camera preferences for a given camera id.
-     * This will remove stored zoom/exposure/focus/rotate/scale/contrast prefs
+     * This will remove stored zoom/exposure/focus/rotate/scale/contrast/crop prefs
      * for the camera token and its physical fallback, so the server will
      * return defaults (which now prefer the camera-reported `minZoom`).
      */
     fun resetCameraPreferences(cameraId: String) {
         try {
             val prefs = PreferenceManager.getDefaultSharedPreferences(context)
-            val editor = prefs.edit()
             val physical = cameraId.substringAfter(':', cameraId)
             // Known keys to remove for a camera
             val keys = listOf(
                 "zoom_$cameraId", "zoom_$physical",
                 "exposure_$cameraId", "exposure_$physical",
                 "focus_$cameraId", "focus_$physical",
+                "focus_lock_$cameraId", "focus_lock_$physical",
+                "focus_lock_distance_$cameraId", "focus_lock_distance_$physical",
                 "camera_rotate_$cameraId", "camera_rotate_$physical",
                 "stream_scale_$cameraId", "stream_scale_$physical",
                 "camera_contrast_$cameraId", "camera_contrast_$physical",
                 "mirror_$cameraId", "mirror_$physical",
-                "snapshot_res_$cameraId", "snapshot_res_$physical"
+                "snapshot_res_$cameraId", "snapshot_res_$physical",
+                "${CropRegion.PREF_PREFIX}$cameraId", "${CropRegion.PREF_PREFIX}$physical"
             )
-            keys.forEach { k -> if (prefs.contains(k)) editor.remove(k) }
-            editor.apply()
+            prefs.edit {
+                keys.forEach { k -> if (prefs.contains(k)) remove(k) }
+            }
             onLog("Reset preferences for camera $cameraId")
 
             // Apply canonical defaults immediately so the live camera reflects the reset
@@ -1346,15 +1544,22 @@ class StreamingServerHelper(
 
                 val now = System.currentTimeMillis()
                 val defaults = mapOf(
-                    "resolution" to "auto",
+                    // "low" also restores the Auto preset's quality, not just stream_res=auto.
+                    "resolution" to "low",
                     "zoom" to String.format(Locale.US, "%.1f", minZoom),
                     "exposure" to "0",
                     "focus_distance" to "-1",
+                    "focus_lock" to "false",
                     "scale" to "1.0",
                     "contrast" to "0",
                     "mirror" to "false",
                     "fps" to "30",
-                    "rotate" to "0"
+                    StreamEncoding.PREF_BITRATE to StreamEncoding.AUTO,
+                    StreamEncoding.PREF_BITRATE_MODE to StreamEncoding.MODE_VBR,
+                    StreamEncoding.PREF_KEYFRAME_INTERVAL to StreamEncoding.DEFAULT_KEYFRAME_INTERVAL_SEC.toString(),
+                    NoiseReduction.PREF to NoiseReduction.DEFAULT_LEVEL.toString(),
+                    "rotate" to "0",
+                    "crop" to "reset"
                 )
 
                 // Dispatch each control through the central handler so prefs are re-written
@@ -1380,6 +1585,9 @@ class StreamingServerHelper(
 
         synchronized(this) {
             // Get references to close outside synchronized block
+            keepRunning = false
+            watchdogJob?.cancel()
+            watchdogJob = null
             serverGeneration++
             isStarting = false
             jobToCancel = serverJob
@@ -1458,9 +1666,58 @@ class StreamingServerHelper(
         onClientDisconnected()
     }
 
-    private data class InfoSize(val w: Int, val h: Int)
+    /**
+     * Wait for an HTTP streaming client to close.
+     *
+     * A blocking read is the only reliable EOF signal here: [BufferedReader.ready] returns false at
+     * EOF, so the old polling loops never noticed an abruptly disconnected client and kept the
+     * camera running for a viewer that was already gone.
+     */
+    private fun awaitStreamClientClose(socket: Socket, reader: BufferedReader) {
+        try {
+            socket.soTimeout = STREAM_READ_PROBE_TIMEOUT_MS
+        } catch (_: Exception) {
+        }
+        try {
+            while (socket.isConnected && !socket.isClosed) {
+                val line = try {
+                    reader.readLine()
+                } catch (_: java.net.SocketTimeoutException) {
+                    continue
+                }
+                if (line == null) return
+            }
+        } catch (_: Exception) {
+        }
+    }
 
-    private data class InfoCamera(val id: String, val facing: String, val label: String, val sizes: List<InfoSize>, val hasFlash: Boolean, val sensorOrientation: Int, val minZoom: Float?, val maxZoom: Float?)
+    /** Estimated stream bandwidth at a given resolution: H.264 target and MJPEG at the current fps. */
+    private data class Bitrates(val h264: Int, val mjpeg: Int)
+
+    private data class InfoSize(val w: Int, val h: Int, val bitrateKbps: Bitrates)
+
+    private data class InfoCamera(
+        val id: String,
+        val facing: String,
+        val label: String,
+        val sizes: List<InfoSize>,
+        val hasFlash: Boolean,
+        val sensorOrientation: Int,
+        val minZoom: Float?,
+        val maxZoom: Float?,
+        val nightMode: Boolean,
+        val nightManual: Boolean,
+        val nightExposureMinMs: Long?,
+        val nightExposureMaxMs: Long?,
+        val nightIsoMin: Int?,
+        val nightIsoMax: Int?,
+        /** True when the active path can address focus distance (CameraX on modern Camera2 HALs). */
+        val manualFocus: Boolean,
+        /** True when this lens has adjustable autofocus that can be frozen. */
+        val focusLock: Boolean,
+        /** Nearest focus distance in dioptres (1/m), or null when the device does not report it. */
+        val minFocusDistance: Float?,
+    )
 
     private data class CameraInfoSource(
         val id: String,
@@ -1476,20 +1733,142 @@ class StreamingServerHelper(
         val cameraId: String?,
         val resolution: String,
         val streamRes: String,
+        /** Configured capture API: auto|camerax|camera1. */
+        val captureApi: String,
+        /** Backend actually running, or null while the camera is idle. */
+        val activeCaptureApi: String?,
         val fps: String,
         val torch: String,
         val deviceHasFlash: Boolean,
         val audioGain: String,
         val snapshotRes: String,
         val motionDetectionEnabled: Boolean,
+        /** Independent Notify on motion switch (off for On demand). */
+        val notifyOnMotion: Boolean,
         val motionSensitivity: String,
         val motionRecordStopDelay: String,
+        /** Motion zones and the schedule/cooldown that gate detection events. */
+        val motionZones: List<MotionZone>,
+        val motionArmSchedule: Boolean,
+        val motionArmStart: String,
+        val motionArmEnd: String,
+        val motionArmDays: Int,
+        val motionCooldownSeconds: Int,
+        val motionSessionActive: Boolean,
+        /** ML object-detection gate settings and model state. */
+        val mlEnabled: Boolean,
+        val mlConfidence: Int,
+        val mlPeople: Boolean,
+        val mlAnimals: Boolean,
+        val mlVehicles: Boolean,
+        val mlModelStatus: String,
+        val mlModelProgress: Float,
+        val mlLastLabels: List<String>,
+        /** Sound detection/classification settings and model state. */
+        val soundEnabled: Boolean,
+        val soundThreshold: Int,
+        val soundAdaptiveFloor: Boolean,
+        val soundCooldownSeconds: Int,
+        val soundClassification: Boolean,
+        val soundConfidence: Int,
+        val soundModelStatus: String,
+        val soundModelProgress: Float,
+        val soundLastLabel: String?,
+        val microphoneAvailable: Boolean,
+        /** Eco idle FPS toggle and live state. */
+        val ecoIdleEnabled: Boolean,
+        val ecoIdleActive: Boolean,
+        val ecoIdleFps: Int,
+        /** FTP upload settings and last status. The password is never serialized. */
+        val ftpEnabled: Boolean,
+        val ftpHost: String,
+        val ftpPort: Int,
+        val ftpUser: String,
+        val ftpRemotePath: String,
+        val ftpPassive: Boolean,
+        val ftpTls: Boolean,
+        val ftpDeleteAfterUpload: Boolean,
+        val ftpHasPassword: Boolean,
+        val ftpStatus: String,
+        val ftpLastError: String?,
+        val ftpLastUploaded: String?,
+        val recordingMode: String,
+        val recordingEvents: RecordingEventConfig,
+        val recordingSegmentMinutes: String,
+        val recordingStorageLimitPercent: String,
+        /** Scheduled recording window (daily, day-masked). */
+        val recordingScheduleStart: String,
+        val recordingScheduleEnd: String,
+        val recordingScheduleDays: Int,
+        val recordingScheduleActive: Boolean,
         val onvifEnabled: Boolean,
         val rtspEnabled: Boolean,
         val rtspAudio: Boolean,
         val rtspSubSize: String,
         val rtspSubFps: String,
         val rtspSubBitrate: String,
+        /** Main stream target: [StreamEncoding.AUTO] or a manual kbps value. */
+        val streamBitrate: String,
+        /** "vbr" or "cbr". */
+        val streamBitrateMode: String,
+        /** Seconds between main-stream keyframes. */
+        val streamKeyframeInterval: String,
+        /** Spatial GPU denoise strength, 0 (off) to 10. */
+        val streamDenoise: String,
+        /** Effective H.264 frame size for the current selection/Auto, e.g. "1280x720". */
+        val effectiveResolution: String,
+        /** Estimated H.264 and MJPEG bitrates for [effectiveResolution], in kbps. */
+        val streamBitrateKbps: Bitrates,
+        /** Selected night-sight mode; `nightMode.active` also accounts for flash suppression. */
+        val nightMode: Boolean,
+        /** Night profile is served from live video because this camera's still path is unreliable. */
+        val nightLiveVideo: Boolean,
+        /** Remove colour from both the live GL and night still pipelines. */
+        val nightGrayscale: Boolean,
+        /** Whether the selected camera has any usable night still pipeline. */
+        val nightModeSupported: Boolean,
+        /** Manual night exposure support and limits for the selected camera. */
+        val nightManualSupported: Boolean,
+        val nightExposureMinMs: Long?,
+        val nightExposureMaxMs: Long?,
+        val nightExposureMs: Long?,
+        val nightIsoMin: Int?,
+        val nightIsoMax: Int?,
+        val nightIso: Int?,
+        /** Automatic night mode: "off", "gps", "lux" or "gps_lux". */
+        val nightAutoMode: String,
+        val nightAuto: Boolean,
+        /** Whether the trigger is allowed to switch night-sight stills itself. */
+        val nightAutoSwitching: Boolean,
+        val nightAutoOffsetMinutes: Int,
+        /** Whether location permission is granted, so the UI can explain why GPS mode is unavailable. */
+        val nightAutoLocationGranted: Boolean,
+        /** True while a GPS fix is actively being acquired. */
+        val nightAutoLocationAcquiring: Boolean,
+        val nightAutoLuxThreshold: Int,
+        /** Whether the phone has an ambient-light sensor for LUX mode. */
+        val nightAutoLuxAvailable: Boolean,
+        /** Phone-local start and end of the current/upcoming automatic night-mode period. */
+        val nightAutoStart: String?,
+        val nightAutoEnd: String?,
+        /** Motion-triggered flash/full-video cycle while night mode is active. */
+        val nightAutoFlash: Boolean,
+        val nightAutoFlashSeconds: Int,
+        /** Text burned into the stream itself (web, RTSP and recordings). */
+        val osd: CameraOsd.Settings,
+        /** Battery temperature in °C at which streaming pauses; 0 disables the guard. */
+        val overheatPauseC: Int,
+        /** Privacy-mask master switch and the zones (normalised to the displayed picture). */
+        val maskingEnabled: Boolean,
+        val maskingZones: List<MaskZone>,
+        /** Software siren running state and the optional auto-stop duration. */
+        val sirenActive: Boolean,
+        val sirenDurationSeconds: Int,
+        /** Torch brightness override (0 = device default) and the API 33+ ceiling. */
+        val torchStrength: Int,
+        val torchStrengthMaxLevel: Int?,
+        /** The "Hide Sponsor" setting: hides the sponsor button in the app and the web UI. */
+        val hideSponsor: Boolean,
     )
 
     private data class DeviceInfo(
@@ -1497,10 +1876,15 @@ class StreamingServerHelper(
         val cameras: List<InfoCamera>,
         val batteryPercent: Int,
         val wifiStrength: Int,
+        /** Battery temperature in degrees Celsius, or null when the device does not report it. */
+        val temperatureC: Double?,
         val settings: StreamSettings,
         val perCameraSettings: Map<String, Map<String, String>> = emptyMap(),
+        /** True when the request authenticated with the view-only account. */
+        val viewOnly: Boolean = false,
     ) {
         fun toJsonString(): String = JSONObject().apply {
+            put("viewOnly", viewOnly)
             put("cameras", JSONArray().apply {
                 cameras.forEach { camera ->
                     put(JSONObject().apply {
@@ -1508,7 +1892,20 @@ class StreamingServerHelper(
                         put("facing", camera.facing)
                         put("label", camera.label)
                         put("hasFlash", camera.hasFlash)
+                        put("nightMode", JSONObject().apply {
+                            put("available", camera.nightMode)
+                            put("manual", camera.nightManual)
+                            put("exposureMinMs", camera.nightExposureMinMs ?: JSONObject.NULL)
+                            put("exposureMaxMs", camera.nightExposureMaxMs ?: JSONObject.NULL)
+                            put("isoMin", camera.nightIsoMin ?: JSONObject.NULL)
+                            put("isoMax", camera.nightIsoMax ?: JSONObject.NULL)
+                        })
                         put("sensorOrientation", camera.sensorOrientation)
+                        put("focus", JSONObject().apply {
+                            put("manual", camera.manualFocus)
+                            put("lock", camera.focusLock)
+                            put("minDistance", camera.minFocusDistance ?: JSONObject.NULL)
+                        })
                         try {
                             put("zoom", JSONObject().apply {
                                 try {
@@ -1526,6 +1923,10 @@ class StreamingServerHelper(
                                 put(JSONObject().apply {
                                     put("w", size.w)
                                     put("h", size.h)
+                                    put("bitrateKbps", JSONObject().apply {
+                                        put("h264", size.bitrateKbps.h264)
+                                        put("mjpeg", size.bitrateKbps.mjpeg)
+                                    })
                                 })
                             }
                         })
@@ -1541,12 +1942,15 @@ class StreamingServerHelper(
             })
             put("batteryPercent", batteryPercent)
             put("wifiStrength", wifiStrength)
+            put("temperatureC", temperatureC ?: JSONObject.NULL)
             put("settings", JSONObject().apply {
                 // Keep global stream-level settings here; per-camera lens settings are exposed
                 // under `cameras[].lensSettings` and should be used by the UI.
                 put("cameraId", settings.cameraId)
                 put("resolution", settings.resolution)
                 put("streamRes", settings.streamRes)
+                put("captureApi", settings.captureApi)
+                put("activeCaptureApi", settings.activeCaptureApi ?: JSONObject.NULL)
                 put("fps", settings.fps)
                 put("torch", settings.torch)
                 // Whether ANY rear lens can drive the flash — the torch is a device-level unit,
@@ -1555,8 +1959,57 @@ class StreamingServerHelper(
                 put("audioGain", settings.audioGain)
                 put("snapshotRes", settings.snapshotRes)
                 put("motionDetectionEnabled", settings.motionDetectionEnabled)
+                put("notifyOnMotion", settings.notifyOnMotion)
                 put("motionSensitivity", settings.motionSensitivity)
                 put("motionRecordStopDelay", settings.motionRecordStopDelay)
+                put("motionZones", JSONArray(MotionZoneSettings.toJson(settings.motionZones)))
+                put("motionArmSchedule", settings.motionArmSchedule)
+                put("motionArmStart", settings.motionArmStart)
+                put("motionArmEnd", settings.motionArmEnd)
+                put("motionArmDays", settings.motionArmDays)
+                put("motionCooldownSeconds", settings.motionCooldownSeconds)
+                put("motionSessionActive", settings.motionSessionActive)
+                put("mlEnabled", settings.mlEnabled)
+                put("mlConfidence", settings.mlConfidence)
+                put("mlPeople", settings.mlPeople)
+                put("mlAnimals", settings.mlAnimals)
+                put("mlVehicles", settings.mlVehicles)
+                put("mlModelStatus", settings.mlModelStatus)
+                put("mlModelProgress", settings.mlModelProgress)
+                put("mlLastLabels", JSONArray(settings.mlLastLabels))
+                put("soundEnabled", settings.soundEnabled)
+                put("soundThreshold", settings.soundThreshold)
+                put("soundAdaptiveFloor", settings.soundAdaptiveFloor)
+                put("soundCooldownSeconds", settings.soundCooldownSeconds)
+                put("soundClassification", settings.soundClassification)
+                put("soundConfidence", settings.soundConfidence)
+                put("soundModelStatus", settings.soundModelStatus)
+                put("soundModelProgress", settings.soundModelProgress)
+                put("soundLastLabel", settings.soundLastLabel ?: JSONObject.NULL)
+                put("microphoneAvailable", settings.microphoneAvailable)
+                put("ecoIdleEnabled", settings.ecoIdleEnabled)
+                put("ecoIdleActive", settings.ecoIdleActive)
+                put("ecoIdleFps", settings.ecoIdleFps)
+                put("ftpEnabled", settings.ftpEnabled)
+                put("ftpHost", settings.ftpHost)
+                put("ftpPort", settings.ftpPort)
+                put("ftpUser", settings.ftpUser)
+                put("ftpRemotePath", settings.ftpRemotePath)
+                put("ftpPassive", settings.ftpPassive)
+                put("ftpTls", settings.ftpTls)
+                put("ftpDeleteAfterUpload", settings.ftpDeleteAfterUpload)
+                put("ftpHasPassword", settings.ftpHasPassword)
+                put("ftpStatus", settings.ftpStatus)
+                put("ftpLastError", settings.ftpLastError ?: JSONObject.NULL)
+                put("ftpLastUploaded", settings.ftpLastUploaded ?: JSONObject.NULL)
+                put("recordingMode", settings.recordingMode)
+                put("recordingEvents", settings.recordingEvents.toJsonObject())
+                put("recordingSegmentMinutes", settings.recordingSegmentMinutes)
+                put("recordingStorageLimitPercent", settings.recordingStorageLimitPercent)
+                put("recordingScheduleStart", settings.recordingScheduleStart)
+                put("recordingScheduleEnd", settings.recordingScheduleEnd)
+                put("recordingScheduleDays", settings.recordingScheduleDays)
+                put("recordingScheduleActive", settings.recordingScheduleActive)
                 // Whether RTSP/ONVIF is enabled. Motion detection is always available in the web UI.
                 put("onvifEnabled", settings.onvifEnabled)
                 put("rtspEnabled", settings.rtspEnabled)
@@ -1564,14 +2017,100 @@ class StreamingServerHelper(
                 put("rtspSubSize", settings.rtspSubSize)
                 put("rtspSubFps", settings.rtspSubFps)
                 put("rtspSubBitrate", settings.rtspSubBitrate)
+                put("streamBitrate", settings.streamBitrate)
+                put("streamBitrateMode", settings.streamBitrateMode)
+                put("streamKeyframeInterval", settings.streamKeyframeInterval)
+                put("streamDenoise", settings.streamDenoise)
+                put("effectiveResolution", settings.effectiveResolution)
+                put("nightMode", JSONObject().apply {
+                    put("enabled", settings.nightMode)
+                    put("liveVideo", settings.nightLiveVideo)
+                    put("nightSightOverride", NightMode.currentNightSightOverride(context) ?: JSONObject.NULL)
+                    put("nightSightDesired", NightMode.desiredNightSight(context))
+                    put("active", NightMode.isActive(context))
+                    put("flashPaused", NightMode.isFlashSuppressed())
+                    put("grayscale", settings.nightGrayscale)
+                    put("grayscaleDesired", NightMode.desiredGrayscale(context))
+                    put("grayscaleFollow", NightMode.isGrayscaleFollowEnabled(context))
+                    put("lens", NightLens.nightCamera(context) ?: JSONObject.NULL)
+                    put("lensDay", NightLens.dayCamera(context) ?: JSONObject.NULL)
+                    put("grayscaleOverride", NightMode.currentGrayscaleOverride(context) ?: JSONObject.NULL)
+                    put("grayscaleEffective", NightMode.effectiveGrayscale(context) || settings.nightLiveVideo)
+                    put("torchMode", NightMode.torchMode(context))
+                    put("available", settings.nightModeSupported)
+                    put("manual", settings.nightManualSupported)
+                    put("exposureMinMs", settings.nightExposureMinMs ?: JSONObject.NULL)
+                    put("exposureMaxMs", settings.nightExposureMaxMs ?: JSONObject.NULL)
+                    put("exposureMs", settings.nightExposureMs ?: JSONObject.NULL)
+                    put("isoMin", settings.nightIsoMin ?: JSONObject.NULL)
+                    put("isoMax", settings.nightIsoMax ?: JSONObject.NULL)
+                    put("iso", settings.nightIso ?: JSONObject.NULL)
+                    put("auto", settings.nightAuto)
+                    put("autoMode", settings.nightAutoMode)
+                    put("autoSwitching", settings.nightAutoSwitching)
+                    put("autoDark", AutoNightMode.currentDark() ?: JSONObject.NULL)
+                    put("autoOffsetMinutes", settings.nightAutoOffsetMinutes)
+                    put("autoLocationGranted", settings.nightAutoLocationGranted)
+                    put("autoLocationAcquiring", settings.nightAutoLocationAcquiring)
+                    put("autoLuxThreshold", settings.nightAutoLuxThreshold)
+                    put("autoLuxAvailable", settings.nightAutoLuxAvailable)
+                    put("autoLux", AutoNightMode.currentLux(context) ?: JSONObject.NULL)
+                    put("autoStart", settings.nightAutoStart ?: JSONObject.NULL)
+                    put("autoEnd", settings.nightAutoEnd ?: JSONObject.NULL)
+                    put("autoFlash", settings.nightAutoFlash)
+                    put("autoFlashSeconds", settings.nightAutoFlashSeconds)
+                    put("autoScheduleStart", AutoNightMode.formatScheduleTime(AutoNightMode.scheduleStartMinutes(context)))
+                    put("autoScheduleEnd", AutoNightMode.formatScheduleTime(AutoNightMode.scheduleEndMinutes(context)))
+                    put("autoCameraAeThreshold", AutoNightMode.cameraAeThreshold(context))
+                    put("autoCameraAeExitLuma", AutoNightMode.cameraAeExitLuma(context))
+                    put("autoCameraAeSource", CameraLightMeter.currentSource())
+                    put("autoCameraAeLatched", CameraLightMeter.isLatched())
+                    val ae = CameraLightMeter.sample()
+                    put("autoCameraAeIso", ae?.iso ?: JSONObject.NULL)
+                    put("autoCameraAeIsoMax", ae?.isoMax ?: JSONObject.NULL)
+                    put("autoCameraAeExposureMs", ae?.exposureNs?.let { it / 1_000_000.0 } ?: JSONObject.NULL)
+                    put("autoCameraAeFrameMs", ae?.frameDurationNs?.let { it / 1_000_000.0 } ?: JSONObject.NULL)
+                    put("autoCameraAeLuma", ae?.luma ?: JSONObject.NULL)
+                    put("autoCameraAeNight", CameraLightMeter.currentDecision() ?: JSONObject.NULL)
+                    put("captureMode", try {
+                        val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                        NightMode.captureMode(cm, settings.cameraId).name.lowercase(Locale.US)
+                    } catch (_: Exception) {
+                        "unknown"
+                    })
+                })
+                put("osd", JSONObject().apply {
+                    put("enabled", settings.osd.enabled)
+                    put("time", settings.osd.time)
+                    put("date", settings.osd.date)
+                    put("battery", settings.osd.battery)
+                    put("wifi", settings.osd.wifi)
+                    put("temperature", settings.osd.temperature)
+                    put("cameraName", settings.osd.cameraNameEnabled)
+                    put("name", settings.osd.cameraName)
+                    put("backgroundAlpha", settings.osd.backgroundAlpha)
+                })
+                put("overheatPauseC", settings.overheatPauseC)
+                put("maskingEnabled", settings.maskingEnabled)
+                put("maskingZones", JSONArray(PrivacySettings.toJson(settings.maskingZones)))
+                put("sirenActive", settings.sirenActive)
+                put("sirenDurationSeconds", settings.sirenDurationSeconds)
+                put("torchStrength", settings.torchStrength)
+                put("torchStrengthMaxLevel", settings.torchStrengthMaxLevel ?: JSONObject.NULL)
+                // Donors can opt out of the sponsor button in the app and the web UI.
+                put("hideSponsor", settings.hideSponsor)
+                put("streamBitrateKbps", JSONObject().apply {
+                    put("h264", settings.streamBitrateKbps.h264)
+                    put("mjpeg", settings.streamBitrateKbps.mjpeg)
+                })
             })
             put("appVersion", context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty())
         }.toString()
     }
 
-    private fun buildDeviceInfo(): DeviceInfo {
+    private fun buildDeviceInfo(viewOnly: Boolean = false): DeviceInfo {
         val context = context
-        val idle = clients.isEmpty() && h264Clients.isEmpty()
+        val idle = clients.isEmpty() && h264Clients.isEmpty() && !cameraBusy()
         val cameraList = buildCameraInfoList(idle)
         // Gather per-camera stored settings from SharedPreferences. Keys use suffixes like
         // zoom_<cameraId>, exposure_<cameraId>, focus_<cameraId> which are already used
@@ -1623,7 +2162,7 @@ class StreamingServerHelper(
                     (storedCamId == "front" && cam.facing == "front")
             }
             val prefBases = buildList {
-                if (isStoredCamera && storedCamId != null) {
+                if (isStoredCamera) {
                     add(storedCamId)
                     if (storedPhysical != null && storedPhysical != storedCamId) add(storedPhysical)
                 }
@@ -1656,6 +2195,8 @@ class StreamingServerHelper(
 
             // Focus distance
             map["focusDistance"] = storedPrefString("-1", "focus_") ?: "-1"
+            // Focus lock (freeze autofocus at the current lens position) is per camera too.
+            map["focusLock"] = storedPrefString("false", "focus_lock_") ?: "false"
 
             // Rotation
             map["rotate"] = storedPrefInt(0, "camera_rotate_").toString()
@@ -1672,6 +2213,9 @@ class StreamingServerHelper(
             // Snapshot resolution optional (per-camera)
             storedPrefString(null, "snapshot_res_")?.let { map["snapshotRes"] = it }
 
+            // Crop rectangle (normalised left,top,right,bottom); empty means the full frame.
+            map["crop"] = storedPrefString("", CropRegion.PREF_PREFIX) ?: ""
+
             id to map
         }
 
@@ -1680,8 +2224,10 @@ class StreamingServerHelper(
             cameras = cameraList,
             batteryPercent = getBatteryPercent(),
             wifiStrength = getWifiStrength(),
+            temperatureC = getTemperatureC(),
             settings = getStreamSettings(cameraList),
             perCameraSettings = perCamera,
+            viewOnly = viewOnly,
         )
     }
 
@@ -1701,21 +2247,154 @@ class StreamingServerHelper(
                 if (match != null) cameraId = match.id
             }
         }
+        val quality = prefs.getString("camera_resolution", "low") ?: "low"
+        val streamRes = prefs.getString("stream_res", "auto") ?: "auto"
+        val fps = prefs.getString("stream_fps", "30") ?: "30"
+        val fpsInt = (fps.toIntOrNull() ?: 30).coerceIn(1, 60)
+        val manualKbps = StreamEncoding.parseBitrateKbps(
+            prefs.getString(StreamEncoding.PREF_BITRATE, null)
+        )
+        val keyframeIntervalSec = StreamEncoding.parseKeyframeIntervalSec(
+            prefs.getString(StreamEncoding.PREF_KEYFRAME_INTERVAL, null)
+        )
+        val bitrateMode = StreamEncoding.normalizeMode(
+            prefs.getString(StreamEncoding.PREF_BITRATE_MODE, null)
+        )
+        // Same sizing/clamping path the encoder uses, so the UI's estimate matches the stream.
+        // When the camera is live, prefer the encoder's real frame size: a lens can negotiate a
+        // smaller size than requested (notably a front camera whose YUV path tops out below its
+        // preview sizes), and the status must not keep advertising the request.
+        val encCaps = H264HardwareEncoder.caps()
+        val (effectiveW, effectiveH) = actualStreamSize()
+            ?: effectiveStreamSize(cameraId, streamRes, quality, encCaps)
+        val h264Bps = StreamSizing.targetBps(effectiveW, effectiveH, fpsInt, manualKbps, encCaps)
+        // MJPEG applies the per-camera Scale post-processing before compressing, so its estimate
+        // uses the scaled output size.
+        val scale = streamScaleFor(cameraId)
+        val mjpegW = Math.round(effectiveW * scale).coerceAtLeast(1)
+        val mjpegH = Math.round(effectiveH * scale).coerceAtLeast(1)
+        val nightManual = NightMode.manualExposure(context, cameraId)
+        val autoMode = AutoNightMode.mode(context)
+        val autoOffset = AutoNightMode.offsetMinutes(context)
+        val autoWindow = if (AutoNightMode.modeIncludesGps(autoMode)) {
+            AutoNightMode.cachedLocation(context)?.let { point ->
+                AutoNightMode.nightWindow(
+                    System.currentTimeMillis(),
+                    point.latitude,
+                    point.longitude,
+                    autoOffset,
+                )
+            }
+        } else {
+            null
+        }
+        val autoStartText = when {
+            autoWindow != null -> AutoNightMode.formatLocalTime(context, autoWindow.startMs)
+            AutoNightMode.modeIncludesSchedule(autoMode) ->
+                AutoNightMode.formatScheduleTime(AutoNightMode.scheduleStartMinutes(context))
+            else -> null
+        }
+        val autoEndText = when {
+            autoWindow != null -> AutoNightMode.formatLocalTime(context, autoWindow.endMs)
+            AutoNightMode.modeIncludesSchedule(autoMode) ->
+                AutoNightMode.formatScheduleTime(AutoNightMode.scheduleEndMinutes(context))
+            else -> null
+        }
+        // The stored camera id may be a logical token ("0:2") while the snapshot path uses the
+        // openable id ("2"). Check every alias so the panel and /video/snapshot agree on the mode.
+        val snapshotResBases = linkedSetOf<String>()
+        fun addSnapshotBasis(id: String?) {
+            if (id.isNullOrBlank()) return
+            snapshotResBases.add(id)
+            val phys = id.substringAfter(':', id)
+            if (phys.isNotBlank()) snapshotResBases.add(phys)
+        }
+        addSnapshotBasis(storedCameraId)
+        addSnapshotBasis(cameraId)
+        val snapshotRes = snapshotResBases.firstNotNullOfOrNull { base ->
+            prefs.getString("snapshot_res_$base", null)?.takeIf { it == "max" || it == "stream" }
+        } ?: "max"
+        val captureApiPref = prefs.getString("capture_api", "auto") ?: "auto"
         return StreamSettings(
             cameraId = cameraId,
-            resolution = prefs.getString("camera_resolution", "low") ?: "low",
-            streamRes = prefs.getString("stream_res", "auto") ?: "auto",
-            fps = prefs.getString("stream_fps", "30") ?: "30",
+            resolution = quality,
+            streamRes = streamRes,
+            captureApi = captureApiPref,
+            activeCaptureApi = activeCaptureApi(),
+            fps = fps,
             torch = prefs.getString("camera_torch", "off") ?: "off",
             deviceHasFlash = anyBackCameraWithFlash(),
             audioGain = prefs.getString("audio_gain", "1.0") ?: "1.0",
-            snapshotRes = prefs.getString("snapshot_res_$cameraId", "max") ?: "max",
-            motionDetectionEnabled = prefs.getBoolean(MotionMonitor.PREF_ENABLED, false),
+            snapshotRes = snapshotRes,
+            motionDetectionEnabled = MotionMonitor.motionDetectionEnabled(context),
+            notifyOnMotion = MotionMonitor.notifyEnabled(context),
             motionSensitivity = prefs.getString(MotionMonitor.PREF_SENSITIVITY, MotionMonitor.DEFAULT_SENSITIVITY.toString())
                 ?: MotionMonitor.DEFAULT_SENSITIVITY.toString(),
             motionRecordStopDelay = prefs.getString(MotionMonitor.PREF_STOP_DELAY, MotionMonitor.DEFAULT_STOP_DELAY.toString())
                 ?: MotionMonitor.DEFAULT_STOP_DELAY.toString(),
-            onvifEnabled = prefs.getBoolean(RtspServer.PREF_ENABLED, false),
+            motionZones = MotionZoneSettings.zones(prefs),
+            motionArmSchedule = prefs.getBoolean(MotionMonitor.PREF_ARM_ENABLED, false),
+            motionArmStart = MotionArmingPolicy.formatClock(
+                MotionArmingPolicy.parseClock(prefs.getString(MotionMonitor.PREF_ARM_START, MotionMonitor.DEFAULT_ARM_START), 0),
+            ),
+            motionArmEnd = MotionArmingPolicy.formatClock(
+                MotionArmingPolicy.parseClock(prefs.getString(MotionMonitor.PREF_ARM_END, MotionMonitor.DEFAULT_ARM_END), 0),
+            ),
+            motionArmDays = prefs.getInt(MotionMonitor.PREF_ARM_DAYS, MotionMonitor.DEFAULT_ARM_DAYS)
+                .let { if (it == 0) MotionMonitor.DEFAULT_ARM_DAYS else it and 0x7f },
+            motionCooldownSeconds = (prefs.getString(MotionMonitor.PREF_MOTION_COOLDOWN, MotionMonitor.DEFAULT_MOTION_COOLDOWN.toString())
+                ?.toIntOrNull() ?: MotionMonitor.DEFAULT_MOTION_COOLDOWN).coerceIn(0, MotionMonitor.MAX_MOTION_COOLDOWN),
+            motionSessionActive = MotionSessionState.active,
+            mlEnabled = MlDetectionSettings.notifyMotion(prefs),
+            mlConfidence = MlDetectionSettings.confidence(prefs),
+            mlPeople = MlDetectionSettings.people(prefs),
+            mlAnimals = MlDetectionSettings.animals(prefs),
+            mlVehicles = MlDetectionSettings.vehicles(prefs),
+            mlModelStatus = MlDetectionState.objectStatus(),
+            mlModelProgress = MlDetectionState.objectProgress(),
+            mlLastLabels = MlDetectionState.lastLabels,
+            soundEnabled = SoundDetectionSettings.enabled(prefs),
+            soundThreshold = SoundDetectionSettings.threshold(prefs),
+            soundAdaptiveFloor = SoundDetectionSettings.adaptive(prefs),
+            soundCooldownSeconds = SoundDetectionSettings.cooldown(prefs),
+            soundClassification = SoundDetectionSettings.classification(prefs),
+            soundConfidence = SoundDetectionSettings.confidence(prefs),
+            soundModelStatus = MlDetectionState.soundStatus(),
+            soundModelProgress = MlDetectionState.soundProgress(),
+            soundLastLabel = MlDetectionState.lastSoundLabel,
+            microphoneAvailable = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED,
+            ecoIdleEnabled = prefs.getBoolean("eco_idle_enabled", false),
+            ecoIdleActive = EcoIdleState.active,
+            ecoIdleFps = EcoIdleState.effectiveFps.takeIf { it > 0 }
+                ?: (prefs.getString("stream_fps", "30")?.toIntOrNull() ?: 30),
+            ftpEnabled = FtpSettings.read(prefs).enabled,
+            ftpHost = FtpSettings.read(prefs).host,
+            ftpPort = FtpSettings.read(prefs).port,
+            ftpUser = FtpSettings.read(prefs).user,
+            ftpRemotePath = FtpSettings.read(prefs).remotePath,
+            ftpPassive = FtpSettings.read(prefs).passive,
+            ftpTls = FtpSettings.read(prefs).tls,
+            ftpDeleteAfterUpload = FtpSettings.read(prefs).deleteAfterUpload,
+            ftpHasPassword = SecureStorage(context).containsSecureString(SecureStorage.KEY_FTP_PASSWORD),
+            ftpStatus = FtpSettings.status(prefs),
+            ftpLastError = FtpSettings.lastError(prefs),
+            ftpLastUploaded = FtpSettings.lastUploaded(prefs),
+            recordingMode = MotionMonitor.modeFor(context),
+            recordingEvents = RecordingEventConfig.read(prefs),
+            recordingSegmentMinutes = prefs.getString(
+                MotionMonitor.PREF_SEGMENT_MINUTES,
+                MotionMonitor.DEFAULT_SEGMENT_MINUTES.toString()
+            ) ?: MotionMonitor.DEFAULT_SEGMENT_MINUTES.toString(),
+            recordingStorageLimitPercent = prefs.getString(
+                MotionMonitor.PREF_STORAGE_LIMIT_PERCENT,
+                MotionMonitor.DEFAULT_STORAGE_LIMIT_PERCENT.toString()
+            ) ?: MotionMonitor.DEFAULT_STORAGE_LIMIT_PERCENT.toString(),
+            recordingScheduleStart = ScheduledRecordingPolicy.startText(prefs),
+            recordingScheduleEnd = ScheduledRecordingPolicy.endText(prefs),
+            recordingScheduleDays = ScheduledRecordingPolicy.daysMask(prefs),
+            recordingScheduleActive = ScheduledRecordingPolicy.isActive(context),
+            onvifEnabled = OnvifConfig.isEnabled(context),
             rtspEnabled = prefs.getBoolean(RtspServer.PREF_ENABLED, false),
             rtspAudio = prefs.getBoolean(RtspServer.PREF_AUDIO, true),
             rtspSubSize = prefs.getString(RtspServer.PREF_SUB_SIZE, null)
@@ -1724,7 +2403,116 @@ class StreamingServerHelper(
                 ?: RtspServer.DEFAULT_SUB_FPS.toString(),
             rtspSubBitrate = prefs.getString(RtspServer.PREF_SUB_BITRATE, null)
                 ?: RtspServer.DEFAULT_SUB_BITRATE_KBPS.toString(),
+            streamBitrate = manualKbps?.toString() ?: StreamEncoding.AUTO,
+            streamBitrateMode = bitrateMode,
+            streamKeyframeInterval = keyframeIntervalSec.toString(),
+            streamDenoise = NoiseReduction.stored(prefs).toString(),
+            effectiveResolution = "${effectiveW}x${effectiveH}",
+            streamBitrateKbps = Bitrates(
+                h264 = h264Bps / 1000,
+                mjpeg = StreamSizing.estimateMjpegKbps(
+                    mjpegW,
+                    mjpegH,
+                    fpsInt,
+                    DeviceMemoryHelper.mjpegJpegQuality(context),
+                ),
+            ),
+            nightMode = NightMode.isEnabled(context),
+            nightLiveVideo = nightProfileLiveVideo(),
+            nightGrayscale = NightMode.isGrayscaleEnabled(context),
+            nightModeSupported = NightMode.supports(context, cameraId),
+            nightManualSupported = nightManual != null,
+            nightExposureMinMs = nightManual?.minExposureMs,
+            nightExposureMaxMs = nightManual?.maxExposureMs,
+            nightExposureMs = nightManual?.let { NightMode.currentExposureMs(context, cameraId, it) },
+            nightIsoMin = nightManual?.minIso,
+            nightIsoMax = nightManual?.maxIso,
+            nightIso = nightManual?.let { NightMode.currentIso(context, cameraId, it) },
+            nightAuto = AutoNightMode.isEnabled(context),
+            nightAutoMode = autoMode,
+            nightAutoSwitching = AutoNightMode.isSwitchingEnabled(context),
+            nightAutoOffsetMinutes = autoOffset,
+            nightAutoLocationGranted = AutoNightMode.hasLocationPermission(context),
+            nightAutoLocationAcquiring = AutoNightMode.isAcquiringLocation(),
+            nightAutoLuxThreshold = AutoNightMode.luxThreshold(context),
+            nightAutoLuxAvailable = AutoNightMode.hasLightSensor(context),
+            nightAutoStart = autoStartText,
+            nightAutoEnd = autoEndText,
+            nightAutoFlash = NightMode.autoFlashEnabled(context),
+            nightAutoFlashSeconds = NightMode.autoFlashSeconds(context),
+            osd = CameraOsd.read(prefs),
+            overheatPauseC = OverheatProtection.stored(prefs),
+            maskingEnabled = prefs.getBoolean(PrivacySettings.PREF_ENABLED, false),
+            maskingZones = PrivacySettings.zones(prefs),
+            sirenActive = SirenState.active,
+            sirenDurationSeconds = prefs.getString("siren_duration_seconds", "0")?.toIntOrNull() ?: 0,
+            torchStrength = TorchStrengthPolicy.sanitize(
+                prefs.getString("torch_strength", "0")?.toIntOrNull(),
+            ),
+            torchStrengthMaxLevel = torchStrengthMaxLevel(),
+            hideSponsor = prefs.getBoolean("hide_sponsor", false),
         )
+    }
+
+    /**
+     * The size the selected lens will actually capture before a stream starts: the stored size
+     * fitted to encoder caps, then negotiated against the output path the lens uses. This is the
+     * idle counterpart of [actualStreamSize], and keeps `/info.json` honest when a front camera's
+     * YUV path cannot reach the 1080p listed for its preview surface.
+     */
+    private fun effectiveStreamSize(
+        cameraId: String?,
+        streamRes: String,
+        quality: String,
+        caps: H264HardwareEncoder.Companion.Caps,
+    ): Pair<Int, Int> {
+        val (w, h) = StreamSizing.effectiveSize(streamRes, quality, caps)
+        val source = cameraSourceFor(cameraId) ?: return w to h
+        val ch = source.sizesCharacteristics
+        val hardwareLevel = ch.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+            ?: source.characteristics.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        val path = CameraStreamSizing.outputPath(
+            front = source.facing == "front",
+            hardwareLevel = hardwareLevel,
+            captureApi = prefs.getString("capture_api", "auto"),
+        )
+        val supported = CameraStreamSizing.outputSizes(ch, path)
+            ?.filter { it.first <= caps.maxW && it.second <= caps.maxH }
+            ?: return w to h
+        return StreamSizing.negotiateSize(w, h, supported)
+    }
+
+    /** The camera list entry matching a stored id/token, or null when it cannot be resolved. */
+    private fun cameraSourceFor(cameraId: String?): CameraInfoSource? {
+        if (cameraId.isNullOrBlank()) return null
+        return try {
+            val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            cameraInfoSources(cm).firstOrNull {
+                it.id == cameraId || it.logicalId == cameraId || it.physicalId == cameraId
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Per-camera MJPEG output scale (the Scale post-processing control); 1.0 when unset. */
+    private fun streamScaleFor(cameraId: String?): Float {
+        if (cameraId.isNullOrBlank()) return 1f
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        val physicalId = cameraId.substringAfter(':', cameraId)
+        val keys = if (physicalId != cameraId) {
+            listOf("stream_scale_$cameraId", "stream_scale_$physicalId")
+        } else {
+            listOf("stream_scale_$cameraId")
+        }
+        for (key in keys) {
+            if (prefs.contains(key)) {
+                val value = prefs.getString(key, null)?.toFloatOrNull() ?: return 1f
+                return if (value.isFinite() && value > 0f) value else 1f
+            }
+        }
+        return 1f
     }
 
     /** True if any rear-facing lens reports a flash unit. Auxiliary lenses (ultra-wide, depth)
@@ -1788,7 +2576,10 @@ class StreamingServerHelper(
             // while idle). Without this, /info.json can omit the selected size and the web UI would
             // treat it as unsupported and fall back to Auto.
             val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+            val streamFps = (prefs.getString("stream_fps", "30")?.toIntOrNull() ?: 30).coerceAtLeast(1)
+            val mjpegQuality = DeviceMemoryHelper.mjpegJpegQuality(context)
             val storedCamId = prefs.getString("camera_id", null)
+            val captureApi = prefs.getString("capture_api", "auto")
             val savedStreamSize = Regex("^(\\d+)x(\\d+)$")
                 .find(prefs.getString("stream_res", "auto") ?: "auto")
                 ?.let { m ->
@@ -1800,18 +2591,30 @@ class StreamingServerHelper(
             sources.map { source ->
                 val ch = source.sizesCharacteristics
                 val label = cameraLabel(source)
+                val hardwareLevel = ch.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+                    ?: source.characteristics.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+                val path = CameraStreamSizing.outputPath(
+                    front = source.facing == "front",
+                    hardwareLevel = hardwareLevel,
+                    captureApi = captureApi,
+                )
                 val set = LinkedHashSet<Pair<Int, Int>>()
-                try {
-                    val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                    map?.getOutputSizes(SurfaceTexture::class.java)?.forEach { set.add(it.width to it.height) }
-                    map?.getOutputSizes(android.media.MediaCodec::class.java)?.forEach { set.add(it.width to it.height) }
-                } catch (_: Exception) {}
-                if (idle) {  // Camera1 preview sizes expose 16:9 that LEGACY Camera2 omits
-                    try {
-                        @Suppress("DEPRECATION") val c1 = android.hardware.Camera.open(source.physicalId?.toIntOrNull() ?: source.logicalId.toIntOrNull() ?: source.fallbackIndex)
-                        @Suppress("DEPRECATION") c1.parameters.supportedPreviewSizes?.forEach { set.add(it.width to it.height) }
-                        @Suppress("DEPRECATION") c1.release()
-                    } catch (_: Exception) {}
+                when (path) {
+                    CameraOutputStream.SURFACE, CameraOutputStream.YUV ->
+                        CameraStreamSizing.outputSizes(ch, path)?.let { set.addAll(it) }
+                    CameraOutputStream.CAMERA1 -> {
+                        // Camera2's surface list is a useful fallback while the camera is busy and
+                        // the legacy API cannot be opened to enumerate its preview sizes.
+                        CameraStreamSizing.outputSizes(ch, CameraOutputStream.SURFACE)
+                            ?.let { set.addAll(it) }
+                        if (idle) {  // Camera1 preview sizes expose 16:9 that LEGACY Camera2 omits
+                            try {
+                                @Suppress("DEPRECATION") val c1 = android.hardware.Camera.open(source.physicalId?.toIntOrNull() ?: source.logicalId.toIntOrNull() ?: source.fallbackIndex)
+                                @Suppress("DEPRECATION") c1.parameters.supportedPreviewSizes?.forEach { set.add(it.width to it.height) }
+                                @Suppress("DEPRECATION") c1.release()
+                            } catch (_: Exception) {}
+                        }
+                    }
                 }
                 if (savedStreamSize != null) {
                     val savedApplies = storedCamId == null ||
@@ -1819,16 +2622,43 @@ class StreamingServerHelper(
                         storedCamId == source.logicalId ||
                         storedCamId == source.physicalId ||
                         storedCamId == source.facing
-                    if (savedApplies) set.add(savedStreamSize)
+                    // Only advertise the stored size if this lens can really deliver it. The web UI
+                    // separately keeps an unavailable saved value selectable, so dropping it here
+                    // does not rewrite the preference to Auto.
+                    if (savedApplies && (set.isEmpty() || savedStreamSize in set)) set.add(savedStreamSize)
                 }
+                val scale = streamScaleFor(source.id)
                 val sizes = set
                     .filter { it.first <= encCaps.maxW && it.second <= encCaps.maxH }
                     .sortedByDescending { it.first * it.second }
-                    .map { InfoSize(it.first, it.second) }
+                    .map { (w, h) ->
+                        val (effectiveW, effectiveH) = StreamSizing.fitToCaps(w, h, encCaps)
+                        val mjpegW = Math.round(effectiveW * scale).coerceAtLeast(1)
+                        val mjpegH = Math.round(effectiveH * scale).coerceAtLeast(1)
+                        InfoSize(
+                            w, h,
+                            Bitrates(
+                                h264 = StreamSizing.estimateKbps(effectiveW, effectiveH, streamFps, encCaps),
+                                mjpeg = StreamSizing.estimateMjpegKbps(
+                                    mjpegW, mjpegH, streamFps, mjpegQuality
+                                ),
+                            )
+                        )
+                    }
                 // Check both physical and logical characteristics for flash availability
                 // Some devices report flash on logical camera, others on physical
                 val hasFlash = ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true ||
                     source.characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                // Night mode can be exposed through the OEM Camera Extension, a Camera2 scene mode,
+                // or (newer devices) the low-light AE boost mode. Check every path.
+                val nightMode = NightMode.hasNightExtension(cm, source.logicalId) ||
+                    NightMode.sceneModeSupported(ch) ||
+                    NightMode.lowLightBoostSupported(ch) ||
+                    NightMode.sceneModeSupported(source.characteristics) ||
+                    NightMode.lowLightBoostSupported(source.characteristics) ||
+                    NightMode.manualExposure(ch) != null ||
+                    NightMode.manualExposure(source.characteristics) != null
+                val nightManual = NightMode.manualExposure(cm, source.id)
                 val sensorOrientation = (ch.get(CameraCharacteristics.SENSOR_ORIENTATION)
                     ?: source.characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION)) ?: 0
                 // Gather zoom-related characteristics and compute fallbacks
@@ -1873,7 +2703,7 @@ class StreamingServerHelper(
                     val computedMax: Float? = try {
                         when {
                             // If the scaler reports a max digital zoom, trust it directly (no artificial cap)
-                            scalerMaxRaw != null -> try { (scalerMaxRaw).toFloat() } catch (_: Exception) { null }
+                            scalerMaxRaw != null -> try { scalerMaxRaw } catch (_: Exception) { null }
                             // Otherwise derive from the same sensor-normalized ratio, inverted
                             thisEffectiveFocal != null && groupMaxEff != null && thisEffectiveFocal > 0f ->
                                 (groupMaxEff / thisEffectiveFocal).coerceAtLeast(1.0f)
@@ -1893,19 +2723,42 @@ class StreamingServerHelper(
                     try {
                         val focalStr = focalLensRaw?.joinToString(",") ?: "<none>"
                         roundedMin = computedMin?.let { roundDown1(it) }
-                        roundedMax = computedMax?.let { roundUp1(it) } ?: scalerMaxRaw?.let { try { roundUp1((it).toFloat()) } catch (_: Exception) { null } }
+                        roundedMax = computedMax?.let { roundUp1(it) } ?: scalerMaxRaw?.let { try { roundUp1(it) } catch (_: Exception) { null } }
 
                         val minStr = roundedMin?.toString() ?: "<unknown>"
                         val maxStr = roundedMax?.toString() ?: "<none>"
-                        val reportedLower = try { rangeRaw?.lower?.toFloat()?.toString() ?: "<none>" } catch (_: Exception) { "<err>" }
-                        val reportedUpper = try { rangeRaw?.upper?.toFloat()?.toString() ?: "<none>" } catch (_: Exception) { "<err>" }
+                        val reportedLower = try { rangeRaw?.lower?.toString() ?: "<none>" } catch (_: Exception) { "<err>" }
+                        val reportedUpper = try { rangeRaw?.upper?.toString() ?: "<none>" } catch (_: Exception) { "<err>" }
 
                         onLog("Camera ${source.id} zoom info: CONTROL_ZOOM_RATIO_RANGE=[$reportedLower,$reportedUpper], LENS_INFO_AVAILABLE_FOCAL_LENGTHS=$focalStr, effectiveFocal=${thisEffectiveFocal ?: "<none>"}, groupMaxEffectiveFocal=${groupMaxEff ?: "<none>"}, focalDerivedMin=${focalDerivedMin ?: "<none>"}, computedMinZoom=$minStr, computedMaxZoom=$maxStr")
                     } catch (_: Exception) {}
 
                     Pair(roundedMin, roundedMax)
                 } catch (_: Exception) { Pair(null, null) }
-                InfoCamera(source.id, source.facing, label, sizes, hasFlash, sensorOrientation, minZoom, maxZoom)
+                val minFocusDistance = try {
+                    ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
+                        ?: source.characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
+                } catch (_: Exception) { null }
+                val afModes = try {
+                    ch.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+                        ?: source.characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+                } catch (_: Exception) { null }
+                val focusLock = afModes?.any {
+                    it == CameraCharacteristics.CONTROL_AF_MODE_AUTO ||
+                        it == CameraCharacteristics.CONTROL_AF_MODE_CONTINUOUS_PICTURE ||
+                        it == CameraCharacteristics.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                } == true || (minFocusDistance ?: 0f) > 0f
+                // Camera1 (used on LEGACY HALs) has no focus-distance control, and LEGACY Camera2
+                // only accepts infinity, so only offer the graded slider on the CameraX path.
+                val manualFocus = hardwareLevel != CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY &&
+                    captureApi != "camera1"
+                InfoCamera(
+                    source.id, source.facing, label, sizes, hasFlash, sensorOrientation,
+                    minZoom, maxZoom, nightMode, nightManual != null,
+                    nightManual?.minExposureMs, nightManual?.maxExposureMs,
+                    nightManual?.minIso, nightManual?.maxIso,
+                    manualFocus, focusLock, minFocusDistance,
+                )
             }
         } catch (_: Throwable) {
             emptyList()
@@ -1953,6 +2806,14 @@ class StreamingServerHelper(
         return sources
     }
 
+    /** Returns `(cameraId, label)` pairs matching the web UI's lens selector. */
+    fun listCameraOptions(): List<Pair<String, String>> = try {
+        val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        cameraInfoSources(cm).map { source -> source.id to cameraLabel(source) }
+    } catch (_: Exception) {
+        emptyList()
+    }
+
     private fun cameraLabel(source: CameraInfoSource): String {
         val id = source.physicalId ?: source.logicalId
         val displayId = source.physicalId ?: source.logicalId
@@ -1969,6 +2830,9 @@ class StreamingServerHelper(
 
     private fun getZoomRatioRangeSafe(ch: CameraCharacteristics?): android.util.Range<Float>? {
         if (ch == null) return null
+        // The fallback CameraCharacteristics.Key constructor needs API 29; zoom ratio itself
+        // only exists from API 30, so older devices have no range to report.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
         return try {
             @Suppress("UNCHECKED_CAST")
             val key = try {
@@ -1987,35 +2851,12 @@ class StreamingServerHelper(
         }
     }
 
-    private fun getBatteryPercent(): Int = try {
-        val bm = context.getSystemService(Context.BATTERY_SERVICE) as? android.os.BatteryManager
-        bm?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
-    } catch (_: Exception) {
-        -1
-    }
+    private fun getBatteryPercent(): Int = DeviceStatus.batteryPercent(context)
 
-    private fun getWifiStrength(): Int = try {
-        val hasWifiPermission = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-            ContextCompat.checkSelfPermission(context, Manifest.permission.NEARBY_WIFI_DEVICES) == PackageManager.PERMISSION_GRANTED ||
-            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        } else {
-            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        }
-        if (!hasWifiPermission) {
-            -1
-        } else {
-            val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
-            val rssi = wifiManager?.connectionInfo?.rssi ?: -127
-            when {
-                rssi == -127 -> -1
-                rssi <= -100 -> 0
-                rssi >= -50 -> 100
-                else -> (rssi + 100) * 2
-            }
-        }
-    } catch (_: Exception) {
-        -1
-    }
+    private fun getTemperatureC(): Double? = DeviceStatus.temperatureC(context)
+
+    private fun getWifiStrength(): Int = DeviceStatus.wifiStrength(context)
+
 
     private fun cleanupExpiredConnections() {
         val now = System.currentTimeMillis()

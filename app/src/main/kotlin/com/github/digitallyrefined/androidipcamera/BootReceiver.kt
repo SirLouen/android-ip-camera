@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.preference.PreferenceManager
+import com.github.digitallyrefined.androidipcamera.helpers.LocaleFallback
 
 /**
  * Offers to start the streaming service after the device boots, when the "start_on_boot"
@@ -28,11 +29,13 @@ import androidx.preference.PreferenceManager
 class BootReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED &&
-            intent.action != "android.intent.action.QUICKBOOT_POWERON"
-        ) {
+        if (!isSupportedBootAction(intent.action)) {
             return
         }
+
+        // Nothing from the previous boot is running any more. The service marks
+        // itself running again below when start_on_boot is able to start it.
+        AppRunState.markStopped(context)
 
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)
         if (!prefs.getBoolean("start_on_boot", false)) return
@@ -74,6 +77,7 @@ class BootReceiver : BroadcastReceiver() {
 
     /** Notification shown after boot on Android 14+, where streaming must be started in the app. */
     private fun postStartNotification(context: Context) {
+        val localized = LocaleFallback.wrap(context)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
             != PackageManager.PERMISSION_GRANTED
@@ -85,10 +89,10 @@ class BootReceiver : BroadcastReceiver() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Start on boot",
+                localized.getString(R.string.notification_start_on_boot_channel),
                 NotificationManager.IMPORTANCE_DEFAULT
             ).apply {
-                description = "Shown after a restart so streaming can be started"
+                description = localized.getString(R.string.notification_start_on_boot_description)
             }
             context.getSystemService(NotificationManager::class.java)
                 .createNotificationChannel(channel)
@@ -103,13 +107,13 @@ class BootReceiver : BroadcastReceiver() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+        val notification = NotificationCompat.Builder(localized, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("Android IP Camera")
-            .setContentText("Tap to start streaming")
+            .setContentTitle(localized.getString(R.string.notification_app_name))
+            .setContentText(localized.getString(R.string.notification_tap_to_start))
             .setStyle(
                 NotificationCompat.BigTextStyle().bigText(
-                    "Android requires the app to be opened before the camera and microphone can start. Tap to start streaming."
+                    localized.getString(R.string.notification_start_on_boot_bigtext)
                 )
             )
             .setContentIntent(contentIntent)
@@ -133,5 +137,8 @@ class BootReceiver : BroadcastReceiver() {
         fun cancelStartNotification(context: Context) {
             NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID)
         }
+
+        internal fun isSupportedBootAction(action: String?): Boolean =
+            action == Intent.ACTION_BOOT_COMPLETED
     }
 }

@@ -1,10 +1,12 @@
 plugins {
     id 'com.android.application'
-    id 'org.jetbrains.kotlin.android'
 }
 
 def skipSigning = project.hasProperty('skipSigning')
-def enableAbiSplits = project.properties.getOrDefault('enableAbiSplits', 'true').toBoolean()
+def enableAbiSplits = (findProperty('enableAbiSplits') ?: 'true').toBoolean()
+// Opt-in strictness for CI: turn compiler and lint warnings into build failures.
+// Local builds keep the default (warnings only) unless -PstrictChecks is passed.
+def strictChecks = project.hasProperty('strictChecks')
 
 def keystorePropertiesFile = rootProject.file("signing.properties")
 def keystoreProperties = new Properties()
@@ -13,26 +15,49 @@ if (keystorePropertiesFile.exists()) {
 }
 
 android {
-    namespace 'com.github.digitallyrefined.androidipcamera'
-    compileSdk 34
+    namespace = 'com.github.digitallyrefined.androidipcamera'
+    compileSdk = 36
+    ndkVersion = "27.2.12479018"
 
     defaultConfig {
-        applicationId "com.github.digitallyrefined.androidipcamera"
-        minSdk 24
-        targetSdk 34
+        applicationId = "com.github.digitallyrefined.androidipcamera"
+        minSdk = 24
+        targetSdk = 36
         // Fork versioning, independent of upstream DigitallyRefined/android-ip-camera:
         // versionName is this fork's own semver (tagged v<versionName>), versionCode a counter
         // increased by one for every release.
-        versionCode 6
-        versionName "0.3.0"
+        versionCode = 6
+        versionName = "0.3.0"
 
         // https://f-droid.org/docs/Reproducible_Builds/#pngs-generated-from-vector-drawables
         vectorDrawables.generatedDensities = []
+
+        // androidx.camera:camera-core ships libimage_processing_util_jni.so for
+        // x86 and x86_64 too, while the Rust OpenTunnel library is only built
+        // for ARM. Packaging the x86 CameraX library would advertise x86
+        // support in the APK/F-Droid listing even though remote access cannot
+        // work there, so only package the ABIs the app actually supports.
+        ndk {
+            abiFilters 'armeabi-v7a', 'arm64-v8a'
+        }
     }
 
-    // https://f-droid.org/docs/Reproducible_Builds/#png-crushcrunch
-    aaptOptions {
-        cruncherEnabled false
+    // ABI splits: one APK per supported architecture plus a universal APK.
+    splits {
+        abi {
+            enable = enableAbiSplits
+            reset()
+            include("armeabi-v7a", "arm64-v8a")
+            universalApk = true
+        }
+    }
+
+    // The app switches languages at runtime, so every language must be in the base
+    // bundle. Play Core language splits are not used.
+    bundle {
+        language {
+            enableSplit = false
+        }
     }
 
     signingConfigs {
@@ -58,41 +83,56 @@ android {
 
     buildTypes {
         debug {
-            minifyEnabled false
+            minifyEnabled = false
+            // https://f-droid.org/docs/Reproducible_Builds/#png-crushcrunch
+            crunchPngs = false
         }
         release {
             if (!skipSigning) {
-                signingConfig signingConfigs.release
+                signingConfig = signingConfigs.release
             }
-            minifyEnabled true
-            crunchPngs false
+            minifyEnabled = true
+            // https://f-droid.org/docs/Reproducible_Builds/#png-crushcrunch
+            crunchPngs = false
             // https://f-droid.org/docs/Reproducible_Builds/#vcs-info
             vcsInfo {
-                include false
+                include = false
             }
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            splits {
-                abi {
-                    enable enableAbiSplits
-                    reset()
-                    include "armeabi-v7a", "arm64-v8a"
-                    universalApk true
-                }
-            }
+        }
+    }
+
+    sourceSets {
+        main {
+            // Filled by buildOpenTunnelNative before the APK's JNI folders are merged.
+            jniLibs.srcDirs += ["${project.layout.buildDirectory.get().asFile}/rustJniLibs"]
         }
     }
 
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_1_8
-        targetCompatibility JavaVersion.VERSION_1_8
-    }
-
-    kotlinOptions {
-        jvmTarget = '1.8'
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
     }
 
     buildFeatures {
-        viewBinding true
+        viewBinding = true
+    }
+
+    lint {
+        // -PstrictChecks (used by CI) fails the build on lint warnings, not just
+        // errors, so a new warning cannot slip into main unnoticed.
+        abortOnError = true
+        warningsAsErrors = strictChecks
+        if (strictChecks) {
+            // Dependabot owns dependency updates and waits five days before
+            // proposing a release (see .github/dependabot.yml). Lint queries
+            // the repositories directly, so it would fail CI as soon as an
+            // upstream release lands. Keep the version checks informational and
+            // let check-lint.py apply the 12-day window (Dependabot's cooldown
+            // plus its weekly schedule) before failing.
+            // AndroidGradlePluginVersion covers both AGP and the Gradle wrapper.
+            informational 'NewerVersionAvailable', 'AndroidGradlePluginVersion'
+        }
     }
 
     dependenciesInfo {
@@ -104,16 +144,27 @@ android {
         jniLibs {
             useLegacyPackaging = true
         }
+        resources {
+            // bcprov, bcpkix and bcutil all ship the same BouncyCastle licence.
+            pickFirsts += ['META-INF/LICENSE.md']
+        }
     }
+}
 
-    applicationVariants.all { variant ->
-        variant.outputs.all { output ->
-            def versionName = variant.versionName
-            def abi = output.getFilter(com.android.build.OutputFile.ABI) ?: "universal"
-            def buildType = variant.buildType.name
+kotlin {
+    compilerOptions {
+        // -PstrictChecks (used by CI) promotes every Kotlin compiler warning to
+        // an error, matching the lint and Rust settings below.
+        allWarningsAsErrors.set(strictChecks)
+    }
+}
 
-            def newApkName = "${project.rootProject.name}-${versionName}-${abi}-${buildType}.apk"
-            outputFileName = newApkName
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        variant.outputs.each { output ->
+            def abi = output.filters.find { it.filterType.name() == 'ABI' }?.identifier ?: "universal"
+            def newApkName = "${rootProject.name}-${output.versionName.get()}-${abi}-${variant.buildType}.apk"
+            output.outputFileName.set(newApkName)
         }
     }
 }
@@ -125,32 +176,243 @@ tasks.whenTaskAdded { task ->
     }
 }
 
+// ---------------------------------------------------------------------------
+// Rust OpenTunnel client (JNI, arm64-v8a + armeabi-v7a)
+// ---------------------------------------------------------------------------
+// Locate the Rust toolchain explicitly instead of trusting PATH. A Gradle daemon
+// keeps the environment of whichever process started it, so a daemon that
+// predates a rustup install (or was started by an IDE) has no ~/.cargo/bin and
+// the cargo task fails with "A problem occurred starting process 'command
+// 'cargo''". Resolved at execution time so the configuration cache cannot pin a
+// stale result.
+def resolveRustBinDir = {
+    def candidates = []
+    def cargoOverride = System.getenv("CARGO")
+    if (cargoOverride) {
+        candidates << new File(cargoOverride).absoluteFile.parentFile
+    }
+    candidates << new File(System.getProperty("user.home"), ".cargo/bin")
+    (System.getenv("PATH") ?: "").split(File.pathSeparator).each { entry ->
+        if (entry) {
+            candidates << new File(entry)
+        }
+    }
+    candidates.find { new File(it, "cargo").canExecute() }
+}
+
+def rustApiLevel = 24
+def rustCrateDir = rootProject.file("opentunnel-native")
+def rustJniDir = project.layout.buildDirectory.dir("rustJniLibs")
+def rustTargetDir = project.layout.buildDirectory.dir("rust-target")
+
+def rustAbis = [
+    [
+        taskSuffix: "Arm64",
+        abi: "arm64-v8a",
+        rustTarget: "aarch64-linux-android",
+        clang: "aarch64-linux-android${rustApiLevel}-clang",
+    ],
+    [
+        taskSuffix: "Armv7",
+        abi: "armeabi-v7a",
+        rustTarget: "armv7-linux-androideabi",
+        clang: "armv7a-linux-androideabi${rustApiLevel}-clang",
+    ],
+]
+
+def rustTaskNames = []
+rustAbis.each { abi ->
+    def taskName = "buildOpenTunnelNative${abi.taskSuffix}"
+    def rustTarget = abi.rustTarget
+    def abiName = abi.abi
+    def clangName = abi.clang
+    rustTaskNames << taskName
+
+    tasks.register(taskName, Exec) {
+        group = "build"
+        description = "Builds the Rust OpenTunnel JNI library for Android ${abiName}"
+        workingDir rustCrateDir
+
+        // Do not use android.ndkDirectory here: it throws "NDK is not installed"
+        // while the project is still being configured. F-Droid installs the NDK
+        // from the metadata `ndk:` field, and other builders may not have it
+        // until the build actually runs. Deriving the path from the SDK keeps
+        // configuration working and lets the task report a useful error.
+        def ndkVersion = android.ndkVersion
+        def sdkDir = androidComponents.sdkComponents.sdkDirectory.get().asFile
+        def ndkDir = new File(sdkDir, "ndk/${ndkVersion}")
+
+        // Keep the local username and checkout path out of the native library.
+        // Computed here because doFirst may not reference the rootProject model.
+        def userHome = new File(System.getProperty("user.home")).absolutePath
+        def cargoHome = new File(System.getenv("CARGO_HOME") ?: new File(userHome, ".cargo").path).absolutePath
+        def rustupHome = new File(System.getenv("RUSTUP_HOME") ?: new File(userHome, ".rustup").path).absolutePath
+        // Specific prefixes must come last: rustc uses the last matching prefix.
+        def rustRemapFlags = [
+            "--remap-path-prefix=${userHome}=/home/user",
+            "--remap-path-prefix=${rustupHome}=/rustup",
+            "--remap-path-prefix=${cargoHome}=/cargo",
+            "--remap-path-prefix=${rootProject.projectDir.absolutePath}=/build/${rootProject.name}",
+        ]
+        // -PstrictChecks (used by CI) makes rustc warnings fatal. Cargo caps
+        // lints for registry dependencies, so only this crate is affected.
+        def rustLintFlags = strictChecks ? ["-D", "warnings"] : []
+        if (rustTarget == "aarch64-linux-android") {
+            // CARGO_ENCODED_RUSTFLAGS replaces the target rustflags from
+            // .cargo/config.toml, so keep the 16 KB page-size link flag.
+            rustRemapFlags.addAll(["-C", "link-arg=-Wl,-z,max-page-size=16384"])
+        }
+
+        environment "CARGO_TARGET_DIR", rustTargetDir.get().asFile.absolutePath
+
+        // --locked keeps the dependency graph pinned to Cargo.lock. Cargo
+        // downloads missing crates into CARGO_HOME; the Docker builder mounts
+        // that at /cache/cargo, so downloads are reused between runs and a
+        // changed Cargo.lock only fetches the new versions.
+        commandLine "cargo", "build", "--release", "--locked", "--target", rustTarget
+
+        doFirst {
+            if (!ndkDir.isDirectory()) {
+                throw new GradleException(
+                    "Android NDK ${ndkVersion} is not installed at ${ndkDir}. " +
+                    "Install it with sdkmanager, or add 'ndk: ${ndkVersion}' to the " +
+                    "F-Droid build metadata."
+                )
+            }
+
+            // The NDK ships one prebuilt LLVM toolchain per host (darwin-x86_64,
+            // linux-x86_64, windows-x86_64). Pick whichever one this machine has.
+            def prebuiltParent = new File(ndkDir, "toolchains/llvm/prebuilt")
+            def prebuilt = prebuiltParent.listFiles()?.find { it.directory }
+            if (prebuilt == null) {
+                throw new GradleException("No NDK LLVM toolchain found under ${prebuiltParent}")
+            }
+            def clang = new File(prebuilt, "bin/${clangName}")
+            def ar = new File(prebuilt, "bin/llvm-ar")
+            def ranlib = new File(prebuilt, "bin/llvm-ranlib")
+
+            [clang, ar, ranlib].each {
+                if (!it.exists()) {
+                    throw new GradleException("Missing NDK tool: ${it}")
+                }
+            }
+
+            environment "CARGO_TARGET_${rustTarget.replace('-', '_').toUpperCase()}_LINKER", clang.absolutePath
+            environment "CC_${rustTarget}", clang.absolutePath
+            environment "CC_${rustTarget.replace('-', '_')}", clang.absolutePath
+            environment "AR_${rustTarget}", ar.absolutePath
+            environment "AR_${rustTarget.replace('-', '_')}", ar.absolutePath
+            environment "RANLIB_${rustTarget}", ranlib.absolutePath
+            environment "RANLIB_${rustTarget.replace('-', '_')}", ranlib.absolutePath
+
+            def encodedRustFlags = System.getenv("CARGO_ENCODED_RUSTFLAGS")
+            def allRustFlags = encodedRustFlags ? encodedRustFlags.split("\u001f", -1).toList() : []
+            allRustFlags.addAll(rustRemapFlags)
+            allRustFlags.addAll(rustLintFlags)
+            environment "CARGO_ENCODED_RUSTFLAGS", allRustFlags.join("\u001f")
+
+            def rustBin = resolveRustBinDir()
+            if (rustBin == null) {
+                throw new GradleException(
+                    "Rust toolchain not found. Install it from https://rustup.rs " +
+                    "(cargo and rustc must be available in ~/.cargo/bin or on PATH), " +
+                    "then re-run the build."
+                )
+            }
+            // cargo shells out to rustc, so the toolchain's bin dir has to come first.
+            def ambientPath = System.getenv("PATH") ?: ""
+            environment "PATH", "${rustBin}${File.pathSeparator}${ambientPath}"
+            executable new File(rustBin, "cargo").absolutePath
+        }
+
+        inputs.files(fileTree(rustCrateDir) {
+            // .cargo/config.toml carries the linker flags (16 KB page alignment),
+            // so a change there has to invalidate the cached build output.
+            include "Cargo.toml", "Cargo.lock", "src/**", ".cargo/config.toml"
+        })
+        inputs.file(rootProject.file("rust-toolchain.toml"))
+        inputs.property "rustTarget", rustTarget
+        inputs.property "rustApiLevel", rustApiLevel
+        inputs.property "ndkVersion", ndkVersion
+        outputs.dir(new File(rustJniDir.get().asFile, abiName))
+
+        doLast {
+            def source = new File(
+                new File(new File(rustTargetDir.get().asFile, rustTarget), "release"),
+                "libopentunnel_native.so"
+            ).toPath()
+            def destinationDir = new File(rustJniDir.get().asFile, abiName).toPath()
+            java.nio.file.Files.createDirectories(destinationDir)
+            java.nio.file.Files.copy(
+                source,
+                destinationDir.resolve("libopentunnel_native.so"),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING
+            )
+        }
+    }
+}
+
+tasks.register("buildOpenTunnelNative") {
+    group = "build"
+    description = "Builds the Rust OpenTunnel JNI library for all supported ABIs"
+    dependsOn rustTaskNames
+}
+
+// Cargo serializes access to its shared target directory; keep the builds ordered.
+tasks.named("buildOpenTunnelNativeArmv7").configure {
+    mustRunAfter "buildOpenTunnelNativeArm64"
+}
+
+tasks.matching { it.name == "preBuild" }.configureEach {
+    dependsOn "buildOpenTunnelNative"
+}
+
 dependencies {
-    implementation 'androidx.core:core-ktx:1.12.0'
-    implementation 'androidx.appcompat:appcompat:1.6.1'
-    implementation 'com.google.android.material:material:1.10.0'
-    implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
+    // 1.19.x requires compileSdk 37; keep the newest release that builds
+    // against the project's compileSdk 36.
+    implementation 'androidx.core:core-ktx:1.18.0'
+    implementation 'androidx.appcompat:appcompat:1.8.0'
+    implementation 'com.google.android.material:material:1.14.0'
+    implementation 'androidx.constraintlayout:constraintlayout:2.2.2'
 
     implementation "androidx.preference:preference-ktx:1.2.1"
-    implementation 'androidx.documentfile:documentfile:1.0.1'
+    implementation 'androidx.documentfile:documentfile:1.1.0'
 
-    // Security dependencies
-    implementation "androidx.security:security-crypto:1.1.0-alpha06"
+    // Security dependencies. The library is deprecated upstream, but replacing
+    // EncryptedSharedPreferences is a separate migration; keep it patched until
+    // then. SecureStorage.kt suppresses the deprecation warnings.
+    implementation "androidx.security:security-crypto:1.1.0"
 
-    // CameraX dependencies
-    implementation 'androidx.camera:camera-core:1.4.0'
-    implementation 'androidx.camera:camera-camera2:1.4.0'
-    implementation 'androidx.camera:camera-lifecycle:1.4.0'
-    implementation 'androidx.camera:camera-view:1.4.0'
+    // CameraX dependencies. 1.7 deprecates the Camera2 interop API this app
+    // relies on (Camera2Interop.Extender, Camera2CameraControl,
+    // Camera2CameraInfo and CaptureRequestOptions), which fails -PstrictChecks.
+    // Stay on the last 1.6.x release until that code is migrated to the new
+    // camera2Interop/applyCamera2Interop extensions.
+    implementation 'androidx.camera:camera-core:1.6.2'
+    implementation 'androidx.camera:camera-camera2:1.6.2'
+    implementation 'androidx.camera:camera-extensions:1.6.2'
+    implementation 'androidx.camera:camera-lifecycle:1.6.2'
+    implementation 'androidx.camera:camera-view:1.6.2'
 
     // Coroutines for asynchronous operations
-    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3'
-    implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.6.2'
-    implementation 'androidx.lifecycle:lifecycle-service:2.6.2'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0'
+    implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.11.1'
+    implementation 'androidx.lifecycle:lifecycle-service:2.11.1'
 
     // BouncyCastle for certificate generation
-    implementation 'org.bouncycastle:bcprov-jdk15on:1.70'
-    implementation 'org.bouncycastle:bcpkix-jdk15on:1.70'
+    implementation 'org.bouncycastle:bcprov-jdk18on:1.87'
+    implementation 'org.bouncycastle:bcpkix-jdk18on:1.87'
+
+    // On-device ML object detection (EfficientDet-Lite0) and sound classification (YAMNet).
+    // LiteRT 1.4.2 is the last Play-free standalone runtime; LiteRT 2.x pulls Play AI
+    // Delivery until 2.5.0. See .github/dependabot.yml and app/lint.xml before bumping.
+    implementation 'com.google.ai.edge.litert:litert:1.4.2'
+
+    // Background FTP upload of finished recordings.
+    implementation 'androidx.work:work-runtime-ktx:2.12.0'
+    implementation 'commons-net:commons-net:3.13.0'
 
     testImplementation 'junit:junit:4.13.2'
+    // Real org.json implementation for JVM unit tests (Android only provides stubs).
+    testImplementation 'org.json:json:20260814'
 }

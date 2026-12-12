@@ -27,14 +27,21 @@ class MotionDetectorCore(
         /** Relative jump in mean brightness treated as a lighting change (tuned on TV-lit footage). */
         private const val LIGHTING_JUMP = 0.35
         private const val LIGHTING_HOLD_FRAMES = 5
+        private const val MAX_RESEED_FRAMES = 10
         private const val BG_ALPHA = 0.05
     }
 
     private val bg = DoubleArray(CELLS)
     private val cur = DoubleArray(CELLS)
+    /** 1 for cells inside the enabled motion zones; null means the whole frame. */
+    @Volatile private var zoneMask: ByteArray? = null
+    @Volatile private var zoneCells = CELLS
     private var seeded = false
+    private var reseedFrames = 0
     private var positives = 0
-    private var lastPositiveMs = 0L
+    /** Timestamp of the last frame that counted as motion (0 until the first detection). */
+    @Volatile var lastMotionAtMs = 0L
+        private set
     private var cooldown = 0
 
     @Volatile var active = false
@@ -44,8 +51,35 @@ class MotionDetectorCore(
         private set
 
     fun reset() {
-        seeded = false; positives = 0
+        seeded = false; reseedFrames = 0; positives = 0
         if (active) { active = false; onMotion(false) }
+    }
+
+    /**
+     * Restrict the changed-cell count to these grid cells. Null (or an empty mask) means the whole
+     * frame. The mask is produced by [MotionZoneMapper] in raw sensor grid space.
+     */
+    fun setZoneMask(mask: ByteArray?) {
+        if (mask != null && mask.size != CELLS) {
+            zoneMask = null
+            zoneCells = CELLS
+            return
+        }
+        zoneMask = mask
+        zoneCells = mask?.count { it.toInt() != 0 }?.takeIf { it > 0 } ?: CELLS
+        // A zone change must not be reported as motion from the old baseline.
+        reset()
+    }
+
+    /**
+     * Re-seed the background over a few frames without ending an active event. Used after a torch
+     * switch so the brightness step is absorbed as the new baseline instead of being reported as
+     * motion, even when the switch lands a frame or two after this call.
+     */
+    fun reseed(frames: Int = 3) {
+        seeded = false
+        positives = 0
+        reseedFrames = frames.coerceIn(1, MAX_RESEED_FRAMES)
     }
 
     /**
@@ -78,7 +112,15 @@ class MotionDetectorCore(
     }
 
     private fun evaluate(nowMs: Long) {
-        if (!seeded) { cur.copyInto(bg); seeded = true; return }
+        // Seed on the first frame, and keep re-seeding for a few frames after a torch switch so
+        // the new brightness (which may arrive asynchronously) becomes the baseline.
+        if (!seeded || reseedFrames > 0) {
+            cur.copyInto(bg)
+            seeded = true
+            reseedFrames = (reseedFrames - 1).coerceAtLeast(0)
+            positives = 0
+            return
+        }
         var shift = 0.0
         var bgMean = 0.0
         for (i in 0 until CELLS) { shift += cur[i] - bg[i]; bgMean += bg[i] }
@@ -86,8 +128,12 @@ class MotionDetectorCore(
         val s = sensitivity().coerceIn(1, 10)
         val threshold = 34.0 - s * 2.6            // luma delta per cell: ~31 (s=1) .. 8 (s=10)
         val areaFraction = 0.04 / s               // share of the frame: 4% (s=1) .. 0.4% (s=10)
+        val mask = zoneMask
         var changed = 0
-        for (i in 0 until CELLS) if (abs(cur[i] - bg[i] - shift) > threshold) changed++
+        for (i in 0 until CELLS) {
+            if (mask != null && mask[i].toInt() == 0) continue
+            if (abs(cur[i] - bg[i] - shift) > threshold) changed++
+        }
         val fraction = changed.toDouble() / CELLS
         lastChangedFraction = fraction
 
@@ -101,10 +147,11 @@ class MotionDetectorCore(
         for (i in 0 until CELLS) bg[i] += (cur[i] - bg[i]) * BG_ALPHA
         if (cooldown > 0) { cooldown--; endIfIdle(nowMs); return }
 
-        if (fraction >= areaFraction) {
+        val requiredCells = (zoneCells * areaFraction).toInt().coerceAtLeast(1)
+        if (changed >= requiredCells) {
             positives++
             if (positives >= startFrames) {
-                lastPositiveMs = nowMs
+                lastMotionAtMs = nowMs
                 if (!active) { active = true; onMotion(true) }
             }
         } else {
@@ -114,6 +161,6 @@ class MotionDetectorCore(
     }
 
     private fun endIfIdle(nowMs: Long) {
-        if (active && nowMs - lastPositiveMs >= holdMs) { active = false; onMotion(false) }
+        if (active && nowMs - lastMotionAtMs >= holdMs) { active = false; onMotion(false) }
     }
 }
