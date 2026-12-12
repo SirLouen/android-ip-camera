@@ -27,18 +27,145 @@ updates:
         patterns:
           - androidx.*
 
-  - package-ecosystem: github-actions
+  # app/ has its own dependency declarations. Listing the module explicitly
+  # makes sure Dependabot checks them.
+  - package-ecosystem: gradle
+    directory: /app
+    schedule:
+      interval: weekly
+      day: sunday
+      time: '01:32'
+      timezone: Europe/London
+    open-pull-requests-limit: 10
+    cooldown:
+      default-days: 5
+    groups:
+      camera-x:
+        patterns:
+          - androidx.camera:*
+      androidx:
+        patterns:
+          - androidx.*
+        exclude-patterns:
+          - androidx.camera:*
+      kotlin:
+        patterns:
+          - org.jetbrains.kotlinx:*
+      bouncycastle:
+        patterns:
+          - org.bouncycastle:*
+      test:
+        patterns:
+          - junit:junit
+          - org.json:json
+    # LiteRT 2.0.0 through 2.4.x pull com.google.android.play:ai-delivery
+    # (Play Core and Play services), so they are not acceptable for the F-Droid
+    # build. 2.5.0 is expected to publish the Play-free artifacts; allow it (and
+    # later versions) so Dependabot opens a deliberate upgrade PR.
+    ignore:
+      - dependency-name: 'com.google.ai.edge.litert:litert'
+        versions:
+          - '[2.0.0,2.5.0)'
+      # CameraX 1.7 deprecates the Camera2 interop API the app uses, and
+      # -PstrictChecks turns those deprecation warnings into build failures.
+      # Remove this once CameraXCapture/NightModeCapture use the new
+      # camera2Interop/applyCamera2Interop extensions.
+      - dependency-name: 'androidx.camera:*'
+        versions:
+          - '>=1.7.0'
+      # androidx.core 1.19 requires compileSdk 37. Remove these once the
+      # project (and the F-Droid/Docker toolchains) move to API 37.
+      - dependency-name: 'androidx.core:core'
+        versions:
+          - '>=1.19.0'
+      - dependency-name: 'androidx.core:core-ktx'
+        versions:
+          - '>=1.19.0'
+
+  - package-ecosystem: rust-toolchain
     directory: /
     schedule:
       interval: weekly
       day: sunday
       time: '01:32'
       timezone: Europe/London
+    open-pull-requests-limit: 10
     cooldown:
       default-days: 5
 
-  - package-ecosystem: bun
-    directory: /server
+  # Dependabot updates Cargo.toml/Cargo.lock here. The Docker builder's
+  # CARGO_HOME cache (/cache/cargo) fetches the new versions on the next build.
+  - package-ecosystem: cargo
+    directory: /opentunnel-native
+    schedule:
+      interval: weekly
+      day: sunday
+      time: '01:32'
+      timezone: Europe/London
+    open-pull-requests-limit: 10
+    cooldown:
+      default-days: 5
+    groups:
+      opentunnel:
+        patterns:
+          - opentunnel
+      rust-dependencies:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - opentunnel
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: sunday
+      time: '01:32'
+      timezone: Europe/London
+    open-pull-requests-limit: 10
+    cooldown:
+      default-days: 5
+    # Keep the builder on JDK 21. F-Droid's Trixie buildserver defaults to 21,
+    # and gradle/gradle-daemon-jvm.properties pins toolchainVersion=21. Bump
+    # those first (see the Dockerfile comment) before allowing newer JDKs.
+    ignore:
+      - dependency-name: 'eclipse-temurin'
+        versions:
+          - '>=22'
+
+  - package-ecosystem: docker-compose
+    directory: /opentunnel-server
+    schedule:
+      interval: weekly
+      day: sunday
+      time: '01:32'
+      timezone: Europe/London
+    open-pull-requests-limit: 10
+    cooldown:
+      default-days: 5
+
+  - package-ecosystem: npm
+    directory: /website
+    schedule:
+      interval: weekly
+      day: sunday
+      time: '01:32'
+      timezone: Europe/London
+    open-pull-requests-limit: 10
+    cooldown:
+      default-days: 5
+    groups:
+      docusaurus:
+        patterns:
+          - '@docusaurus/*'
+      react:
+        patterns:
+          - react
+          - react-dom
+          - '@types/react'
+
+  - package-ecosystem: github-actions
+    directory: /
     schedule:
       interval: weekly
       day: sunday

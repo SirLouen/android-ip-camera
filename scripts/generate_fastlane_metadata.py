@@ -83,6 +83,9 @@ def paragraphs_to_html(lines):
 def md_links_to_html(text):
     return re.sub(r'\[([^\]]+)\]\(([^)]+)\)', r'<a href="\2">\1</a>', text)
 
+def md_bold_to_html(text):
+    return re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', text)
+
 def extract_full_description(readme):
     features = section_lines(readme, "Features")
     warnings = section_lines(readme, "Warning")
@@ -96,13 +99,19 @@ def extract_full_description(readme):
     html += '<p>For more details/usage see: <a href="https://github.com/DigitallyRefined/android-ip-camera">Android IP Camera GitHub Readme</a></p>'
     return html.strip() or ""
 
-def extract_version_name_as_code(build_gradle_path):
+def extract_version_code(build_gradle_path):
     text = read_file(build_gradle_path)
-    # Match versionName "x.y.z"
-    m = re.search(r'versionName\s+"(\d+\.\d+\.\d+)"', text)
+    # Fastlane names changelogs after the Android versionCode. Match both
+    # Groovy style (`versionCode 201`) and assignment style (`versionCode = 201`,
+    # including the Kotlin DSL).
+    m = re.search(r'^\s*versionCode\s*=?\s*(\d+)\s*$', text, re.MULTILINE)
     if m:
-        version_str = m.group(1)
-        return int(version_str.replace('.', ''))
+        return int(m.group(1))
+
+    # Fallback for projects that only declare versionName. Match both styles too.
+    m = re.search(r'^\s*versionName\s*=?\s*"(\d+(?:\.\d+)*)"', text, re.MULTILINE)
+    if m:
+        return int(m.group(1).replace('.', ''))
     return None
 
 def convert_webp_to_png(src, dest):
@@ -292,10 +301,13 @@ def main():
 
     write_file(out_dir / "title.txt", title)
     write_file(out_dir / "short_description.txt", md_links_to_html(short_desc[:80]))
-    write_file(out_dir / "full_description.txt", md_links_to_html(full_desc[:4000]))
+    write_file(out_dir / "full_description.txt", md_bold_to_html(md_links_to_html(full_desc[:4000])))
 
-    # Extract versionName and format as 9-digit code (0.2.2 -> 000002002)
-    version_code = extract_version_name_as_code(str(build_gradle_path)) or "000000001"
+    version_code = extract_version_code(str(build_gradle_path))
+    if version_code is None:
+        print(f"Error: could not determine versionCode from {build_gradle_path}", file=sys.stderr)
+        return 1
+
     release_notes = os.getenv("RELEASE_NOTES", "").strip()
     if not release_notes:
         release_notes = f"Release {os.getenv('RELEASE_TAG', '').strip()}"
@@ -317,12 +329,6 @@ def main():
     write_file(out_dir / "changelogs" / f"{version_code}.txt", _truncate_replace_line(safe_notes, 500))
 
     images_dir = out_dir / "images"
-    phone_dir = images_dir / "phoneScreenshots"
-    phone_dir.mkdir(parents=True, exist_ok=True)
-    screenshot_src = repo_root / "screenshot.webp"
-    if screenshot_src.exists():
-        png_dest = phone_dir / "1.png"
-        ok = convert_webp_to_png(str(screenshot_src), str(png_dest))
 
     icons = find_icon_pngs(str(repo_root))
     if icons:
@@ -339,9 +345,6 @@ def main():
         made_icon = False
         if background_xml.exists() and foreground_xml.exists():
             made_icon = render_icon_from_vectors(str(background_xml), str(foreground_xml), str(images_dir / "icon.png"), size=512)
-        if not made_icon and screenshot_src.exists():
-            # Fallback: generate icon from screenshot if available
-            create_icon_from_screenshot(str(screenshot_src), str(images_dir / "icon.png"))
 
     print(json.dumps({"output_dir": str(out_dir)}))
 

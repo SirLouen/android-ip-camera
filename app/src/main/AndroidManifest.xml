@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Camera permission -->
     <uses-permission android:name="android.permission.CAMERA" />
@@ -8,59 +9,78 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Internet permissions for streaming -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Server-only mode after a background restart (e.g. MY_PACKAGE_REPLACED) uses the
+         connectedDevice foreground type until an activity brings camera/microphone back. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <!-- Allows waking the camera activity via a full-screen intent notification after an
+         external update (MY_PACKAGE_REPLACED) or while locked, where Android 14+ blocks
+         direct background activity launches and background camera foreground service starts. -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <!-- ONVIF WS-Discovery (UniFi Protect / Home Assistant find the camera via multicast) -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+    <!-- Only needed on API 32 and below for legacy recordings/certificate file access. -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="32" />
-    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" android:maxSdkVersion="32" />
-    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation" />
+    <!-- Location: optional, requested only when GPS automatic night mode (sunrise/sunset) is
+         selected. Also used for the Wi-Fi signal badge on older Android versions when granted. -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission
+        android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="s" />
     <!-- Optional start on boot, off by default -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <uses-feature android:name="android.hardware.camera.any" />
 
+    <!-- Hardware NVRs subscribe to ONVIF events with a plain-HTTP ConsumerReference on the
+         LAN, so outbound wsnt:Notify POSTs must be allowed to use cleartext. The camera's
+         own endpoints remain plain HTTP unless TLS is enabled in Settings. -->
+    <!-- localeConfig populates the Android 13+ per-app language list. Older versions ignore
+         it and use AppCompat's autoStoreLocales instead. -->
     <application
+        android:usesCleartextTraffic="true"
+        android:localeConfig="@xml/locales_config"
+        tools:ignore="UnusedAttribute"
         android:label="Android IP Camera"
         android:icon="@mipmap/ic_launcher"
-        android:roundIcon="@mipmap/ic_launcher"
-        android:usesCleartextTraffic="true"
-        android:theme="@style/Theme.AppCompat.Light.DarkActionBar">
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.AndroidIPCamera">
         <activity
             android:name=".activities.MainActivity"
+            android:launchMode="singleTop"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- androidipcamera://associate?server=...&code=... from the relay pairing page -->
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="androidipcamera" android:host="associate" />
-            </intent-filter>
-            <!-- Some QR scanners (e.g. LineageOS) can only share the scanned text
-                 instead of opening the androidipcamera:// link directly. -->
-            <intent-filter>
-                <action android:name="android.intent.action.SEND" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="text/plain" />
-            </intent-filter>
         </activity>
         <activity
             android:name=".activities.SettingsActivity"
-            android:label="Settings"
-            android:parentActivityName=".activities.MainActivity" />
+            android:label="@string/settings"
+            android:parentActivityName=".activities.MainActivity"
+            android:theme="@style/Theme.AndroidIPCamera.Settings" />
+
+        <service
+            android:name="androidx.appcompat.app.AppLocalesMetadataHolderService"
+            android:enabled="false"
+            android:exported="false">
+            <meta-data
+                android:name="autoStoreLocales"
+                android:value="true" />
+        </service>
 
         <service
             android:name=".StreamingService"
-            android:foregroundServiceType="camera|microphone"
+            android:foregroundServiceType="camera|microphone|location|connectedDevice"
             android:exported="false" />
 
         <receiver
@@ -69,7 +89,17 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Reopens the app when an external updater (e.g. Obtainium) replaces it
+             while the streaming service was running. -->
+        <receiver
+            android:name=".RelaunchReceiver"
+            android:enabled="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
     </application>

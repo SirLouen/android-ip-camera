@@ -30,6 +30,8 @@ class H264HardwareEncoder(
     val useSurface: Boolean,
     /** Seconds between keyframes. Longer saves bandwidth; new viewers wait up to this long. */
     keyFrameIntervalSec: Int = 1,
+    /** [MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR] or [MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR]. */
+    bitrateMode: Int = MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
     private val onNal: (ByteArray, Boolean, Long) -> Unit
 ) {
     private val codec: MediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
@@ -49,6 +51,11 @@ class H264HardwareEncoder(
     /** Optional recording callback. Called with (annexBBytes, isKeyframe, presentationTimeUs). */
     @Volatile var onRecordFrame: ((ByteArray, Boolean, Long) -> Unit)? = null
 
+    /** Optional burned-in OSD; evaluated once per frame in the byte-buffer/night paths. */
+    @Volatile var overlayProvider: ((Int, Int) -> CameraOverlayRenderer.Frame?)? = null
+    /** Privacy masks in displayed-picture space; applied before the OSD. */
+    @Volatile var privacyZones: List<MaskZone> = emptyList()
+
     /** Elapsed realtime of the last encoded output, so the service can tell a stalled encoder from a live one. */
     @Volatile var lastOutputAtMs = 0L
         private set
@@ -67,25 +74,63 @@ class H264HardwareEncoder(
     init {
         val colorFormat = if (useSurface) MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
                           else pickYuvFormat()   // sets semiPlanar; NV12 if the HW takes it, else I420
+        // Ask the codec whether it can honour the requested mode; older encoders only do VBR.
+        var mode = bitrateMode
+        try {
+            val encoderCaps = codec.codecInfo
+                .getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                .encoderCapabilities
+            if (encoderCaps?.isBitrateModeSupported(mode) != true) {
+                mode = MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+            }
+        } catch (_: Exception) {
+            mode = MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+        }
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat)
             setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
             setInteger(MediaFormat.KEY_FRAME_RATE, frameRate)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, keyFrameIntervalSec)
-            try { setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR) } catch (_: Exception) {}
+            setInteger(MediaFormat.KEY_BITRATE_MODE, mode)
         }
-        try {
+        fun configureAndStart() {
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             if (useSurface) inputSurface = codec.createInputSurface()
             codec.start()
+        }
+        try {
+            configureAndStart()
         } catch (e: Exception) {
-            // e.g. a size this encoder does not support: free the codec so the caller can retry.
-            try { inputSurface?.release() } catch (_: Exception) {}
-            try { codec.release() } catch (_: Exception) {}
-            throw e
+            if (mode != MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR) {
+                // Some encoders advertise CBR but reject it at configure time; keep the stream
+                // alive rather than turning a bitrate-mode preference into a failed camera start.
+                Log.w(TAG, "Bitrate mode $mode rejected, falling back to VBR: ${e.message}")
+                mode = MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                format.setInteger(MediaFormat.KEY_BITRATE_MODE, mode)
+                try { inputSurface?.release() } catch (_: Exception) {}
+                inputSurface = null
+                try { codec.reset() } catch (_: Exception) {}
+                try {
+                    configureAndStart()
+                } catch (retry: Exception) {
+                    releaseCodec()
+                    throw retry
+                }
+            } else {
+                // e.g. a size this encoder does not support: free the codec so the caller can retry.
+                releaseCodec()
+                throw e
+            }
         }
         thread = Thread { drainLoop() }.apply { isDaemon = true; start() }
-        Log.i(TAG, "H264HardwareEncoder started ${width}x$height @${frameRate}fps ${bitRate / 1000}kbps surface=$useSurface")
+        Log.i(TAG, "H264HardwareEncoder started ${width}x$height @${frameRate}fps ${bitRate / 1000}kbps " +
+            "surface=$useSurface mode=${if (mode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) "CBR" else "VBR"} " +
+            "keyframe=${keyFrameIntervalSec}s")
+    }
+
+    private fun releaseCodec() {
+        try { inputSurface?.release() } catch (_: Exception) {}
+        try { codec.release() } catch (_: Exception) {}
     }
 
     fun requestKeyFrame() {
@@ -93,6 +138,8 @@ class H264HardwareEncoder(
     }
 
     /** ponytail: NV12 vs I420 is the classic cross-device MediaCodec gotcha — ask the codec which it takes. */
+    @Suppress("DEPRECATION") // Planar/semi-planar are deprecated for flexible YUV, but still the only
+    // way to tell the two codec buffer layouts apart when feeding byte buffers.
     private fun pickYuvFormat(): Int {
         val supported = try { codec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).colorFormats.toSet() }
                         catch (_: Exception) { emptySet<Int>() }
@@ -111,22 +158,33 @@ class H264HardwareEncoder(
      * buffer is free. [rotation] is an angle in degrees (multiple of 90) applied before encoding so the
      * emitted H.264 stream carries the rotation baked in — downstream clients need no extra transcode.
      * When [rotation] is 90/270 the encoder must already have been created with swapped width/height.
+     * [crop] is applied after rotation/mirror and must match the encoder's configured size.
      */
-    fun feed(image: ImageProxy, ptsUs: Long, mirror: Boolean = false, rotation: Int = 0) {
+    fun feed(
+        image: ImageProxy,
+        ptsUs: Long,
+        mirror: Boolean = false,
+        rotation: Int = 0,
+        crop: CropRegion? = null,
+        /** Keep every Y sample and neutralise U/V for Grayscale Night Mode. */
+        grayscale: Boolean = false,
+    ) {
         if (useSurface) return
         synchronized(codecLock) {
             if (!running) return
             try {
                 val idx = codec.dequeueInputBuffer(2000)
                 if (idx < 0) return
+                val osd = overlayProvider?.invoke(width, height)
 
-                if (rotation % 360 == 0) {
+                if (rotation % 360 == 0 && crop == null && privacyZones.isEmpty()) {
                     // Always use getInputImage for proper stride handling; when mirror is needed
                     // we copy source pixels in reversed column order instead of post-mirroring.
                     val dstImage = codec.getInputImage(idx)
                     if (dstImage != null) {
-                        if (mirror) mirroredCopyYuv(image, dstImage)
-                        else copyYuv(image, dstImage)
+                        if (mirror) mirroredCopyYuv(image, dstImage, grayscale)
+                        else copyYuv(image, dstImage, grayscale)
+                        if (osd != null) YuvOverlay.blendIntoImage(dstImage, osd, width, height)
                         val size = width * height * 3 / 2
                         codec.queueInputBuffer(idx, 0, size, ptsUs, 0)
                         return
@@ -139,6 +197,8 @@ class H264HardwareEncoder(
                     var arr = yuv
                     if (arr == null || arr.size != size) { arr = ByteArray(size); yuv = arr }
                     toYuv420(image, arr)
+                    if (grayscale) Grayscale.neutralizeYuv420Chroma(arr, width, height)
+                    if (osd != null) YuvOverlay.blendIntoDenseYuv(arr, width, height, semiPlanar, osd)
                     buf.clear(); buf.put(arr, 0, size)
                     codec.queueInputBuffer(idx, 0, size, ptsUs, 0)
                     return
@@ -155,10 +215,15 @@ class H264HardwareEncoder(
                     var srcArr = yuv
                     if (srcArr == null || srcArr.size != srcSize) { srcArr = ByteArray(srcSize); yuv = srcArr }
                     toYuv420(image, srcArr, image.width, image.height)
+                    if (grayscale) Grayscale.neutralizeYuv420Chroma(srcArr, image.width, image.height)
                     val dstSize = width * height * 3 / 2
                     var dstArr = rotYuv
                     if (dstArr == null || dstArr.size != dstSize) { dstArr = ByteArray(dstSize); rotYuv = dstArr }
-                    rotateYuv(srcArr, image.width, image.height, rotation, mirror, semiPlanar, dstArr)
+                    rotateYuv(srcArr, image.width, image.height, rotation, mirror, semiPlanar, dstArr, crop)
+                    if (privacyZones.isNotEmpty()) {
+                        PrivacyMasker.applyDenseYuv(dstArr, width, height, semiPlanar, privacyZones)
+                    }
+                    if (osd != null) YuvOverlay.blendIntoDenseYuv(dstArr, width, height, semiPlanar, osd)
                     writeRotatedDenseToInputImage(dstImage, dstArr, width, height)
                     codec.queueInputBuffer(idx, 0, dstSize, ptsUs, 0)
                     return
@@ -169,16 +234,146 @@ class H264HardwareEncoder(
                 var srcArr = yuv
                 if (srcArr == null || srcArr.size != srcSize) { srcArr = ByteArray(srcSize); yuv = srcArr }
                 toYuv420(image, srcArr, image.width, image.height)
+                if (grayscale) Grayscale.neutralizeYuv420Chroma(srcArr, image.width, image.height)
                 val dstSize = width * height * 3 / 2
                 var dstArr = rotYuv
                 if (dstArr == null || dstArr.size != dstSize) { dstArr = ByteArray(dstSize); rotYuv = dstArr }
                 rotateYuv(srcArr, image.width, image.height, rotation, mirror, semiPlanar, dstArr)
+                if (privacyZones.isNotEmpty()) {
+                    PrivacyMasker.applyDenseYuv(dstArr, width, height, semiPlanar, privacyZones)
+                }
+                if (osd != null) YuvOverlay.blendIntoDenseYuv(dstArr, width, height, semiPlanar, osd)
                 val buf = codec.getInputBuffer(idx)
                 if (buf == null) { codec.queueInputBuffer(idx, 0, 0, ptsUs, 0); return }
                 buf.clear(); buf.put(dstArr, 0, dstSize)
                 codec.queueInputBuffer(idx, 0, dstSize, ptsUs, 0)
             } catch (e: Exception) {
                 if (running) Log.e(TAG, "feed: ${e.message}")
+            }
+        }
+    }
+
+    /**
+     * Feed a dense NV21 frame (as produced by [convertBitmapToNV21]) to the byte-buffer encoder.
+     * Used by the Night mode stills path, where frames are JPEG photos rather than camera YUV
+     * frames. The caller has already rotated/cropped/scaled the bitmap to [width]×[height].
+     */
+    fun feedNv21(nv21: ByteArray, ptsUs: Long) {
+        if (useSurface) return
+        val expected = width * height * 3 / 2
+        if (nv21.size < expected) return
+        synchronized(codecLock) {
+            if (!running) return
+            val osd = overlayProvider?.invoke(width, height)
+            if (privacyZones.isNotEmpty()) {
+                PrivacyMasker.applyDenseYuv(nv21, width, height, true, privacyZones)
+            }
+            if (osd != null) YuvOverlay.blendIntoNv21(nv21, width, height, osd)
+            var idx = -1
+            try {
+                idx = codec.dequeueInputBuffer(5000)
+                if (idx < 0) return
+                val dstImage = codec.getInputImage(idx)
+                if (dstImage != null) {
+                    writeNv21ToInputImage(nv21, width, height, dstImage)
+                } else {
+                    val buf = codec.getInputBuffer(idx)
+                    if (buf == null) {
+                        codec.queueInputBuffer(idx, 0, 0, ptsUs, 0)
+                        idx = -1
+                        return
+                    }
+                    val size = width * height * 3 / 2
+                    var arr = yuv
+                    if (arr == null || arr.size != size) { arr = ByteArray(size); yuv = arr }
+                    nv21ToCodecLayout(nv21, width, height, semiPlanar, arr)
+                    buf.clear(); buf.put(arr, 0, size)
+                }
+                codec.queueInputBuffer(idx, 0, width * height * 3 / 2, ptsUs, 0)
+                idx = -1
+            } catch (e: Exception) {
+                if (running) Log.e(TAG, "feedNv21: ${e.message}")
+            } finally {
+                // Never leave a dequeued input buffer unchecked: recycle it so the codec can keep going.
+                if (idx >= 0) {
+                    try { codec.queueInputBuffer(idx, 0, 0, ptsUs, 0) } catch (_: Exception) {}
+                }
+            }
+        }
+    }
+
+    /** Copy a dense NV21 buffer into the codec's input [Image], honouring its plane strides. */
+    private fun writeNv21ToInputImage(nv21: ByteArray, w: Int, h: Int, image: Image) {
+        val planes = image.planes
+        val yPlane = planes[0]
+        val yBuffer = yPlane.buffer
+        val yRowStride = yPlane.rowStride
+        val yPixelStride = yPlane.pixelStride
+        for (row in 0 until h) {
+            val src = row * w
+            if (yPixelStride == 1) {
+                yBuffer.position(row * yRowStride)
+                yBuffer.put(nv21, src, w)
+            } else {
+                var dst = row * yRowStride
+                for (col in 0 until w) {
+                    yBuffer.put(dst, nv21[src + col])
+                    dst += yPixelStride
+                }
+            }
+        }
+
+        val uPlane = planes[1]
+        val vPlane = planes[2]
+        val uBuffer = uPlane.buffer
+        val vBuffer = vPlane.buffer
+        val cw = w / 2
+        val ch = h / 2
+        val uvOffset = w * h
+        for (row in 0 until ch) {
+            val srcRow = uvOffset + row * w
+            for (col in 0 until cw) {
+                val v = nv21[srcRow + col * 2]
+                val u = nv21[srcRow + col * 2 + 1]
+                uBuffer.put(row * uPlane.rowStride + col * uPlane.pixelStride, u)
+                vBuffer.put(row * vPlane.rowStride + col * vPlane.pixelStride, v)
+            }
+        }
+    }
+
+    /** Dense NV21 → the codec's byte-buffer layout (NV12 interleaved or I420 planar). */
+    private fun nv21ToCodecLayout(nv21: ByteArray, w: Int, h: Int, semiPlanar: Boolean, dst: ByteArray) {
+        val ySize = w * h
+        System.arraycopy(nv21, 0, dst, 0, ySize)
+        val cw = w / 2
+        val ch = h / 2
+        if (semiPlanar) {
+            // NV21 is V,U interleaved; NV12 (the common codec layout) is U,V.
+            var src = ySize
+            var out = ySize
+            repeat(ch) {
+                var col = 0
+                while (col < cw) {
+                    val v = nv21[src + col * 2]
+                    val u = nv21[src + col * 2 + 1]
+                    dst[out + col * 2] = u
+                    dst[out + col * 2 + 1] = v
+                    col++
+                }
+                src += w
+                out += w
+            }
+        } else {
+            // I420: planar U then V.
+            val uOffset = ySize
+            val vOffset = ySize + cw * ch
+            for (row in 0 until ch) {
+                val srcRow = ySize + row * w
+                val dstRow = row * cw
+                for (col in 0 until cw) {
+                    dst[uOffset + dstRow + col] = nv21[srcRow + col * 2 + 1]
+                    dst[vOffset + dstRow + col] = nv21[srcRow + col * 2]
+                }
             }
         }
     }
@@ -195,20 +390,35 @@ class H264HardwareEncoder(
         rotation: Int,
         mirror: Boolean,
         semiPlanar: Boolean,
-        dst: ByteArray
+        dst: ByteArray,
+        crop: CropRegion? = null,
     ) {
         val swap = rotation == 90 || rotation == 270
-        val dstW = if (swap) srcH else srcW
-        val dstH = if (swap) srcW else srcH
+        val fullW = if (swap) srcH else srcW
+        val fullH = if (swap) srcW else srcH
+        val bounds = crop?.pixelBounds(fullW, fullH)
+        // The encoder was created for the crop's pixel size; when there is no crop this is fullW/H.
+        val dstW = width
+        val dstH = height
+        val cropX = bounds?.left ?: 0
+        val cropY = bounds?.top ?: 0
+        val cropW = bounds?.width ?: fullW
+        val cropH = bounds?.height ?: fullH
+
+        fun mapX(dx: Int): Int = cropX + (dx.toLong() * cropW / dstW).toInt()
+        fun mapY(dy: Int): Int = cropY + (dy.toLong() * cropH / dstH).toInt()
 
         val cw = srcW / 2; val ch = srcH / 2
         val dcw = dstW / 2; val dch = dstH / 2
+        val cropCx = cropX / 2; val cropCy = cropY / 2
+        val cropCw = (cropW / 2).coerceAtLeast(1); val cropCh = (cropH / 2).coerceAtLeast(1)
 
         // Y plane
         for (dy in 0 until dstH) {
             val dRowOff = dy * dstW
+            val fy = mapY(dy)
             for (dx in 0 until dstW) {
-                val (sx, sy) = rotatedSrcCoords(dx, dy, srcW, srcH, rotation, mirror)
+                val (sx, sy) = rotatedSrcCoords(mapX(dx), fy, srcW, srcH, rotation, mirror)
                 dst[dRowOff + dx] = src[sy * srcW + sx]
             }
         }
@@ -219,8 +429,10 @@ class H264HardwareEncoder(
             val dOff = dstW * dstH
             for (dy in 0 until dch) {
                 val dRowOff = dOff + dy * dcw * 2
+                val fy = cropCy + (dy.toLong() * cropCh / dch).toInt()
                 for (dx in 0 until dcw) {
-                    val (sx, sy) = rotatedSrcCoords(dx, dy, cw, ch, rotation, mirror)
+                    val fx = cropCx + (dx.toLong() * cropCw / dcw).toInt()
+                    val (sx, sy) = rotatedSrcCoords(fx, fy, cw, ch, rotation, mirror)
                     val sIdx = sOff + (sy * cw + sx) * 2
                     val dIdx = dRowOff + dx * 2
                     dst[dIdx] = src[sIdx]
@@ -236,8 +448,10 @@ class H264HardwareEncoder(
             for (dy in 0 until dch) {
                 val dRowOffU = duOff + dy * dcw
                 val dRowOffV = dvOff + dy * dcw
+                val fy = cropCy + (dy.toLong() * cropCh / dch).toInt()
                 for (dx in 0 until dcw) {
-                    val (sx, sy) = rotatedSrcCoords(dx, dy, cw, ch, rotation, mirror)
+                    val fx = cropCx + (dx.toLong() * cropCw / dcw).toInt()
+                    val (sx, sy) = rotatedSrcCoords(fx, fy, cw, ch, rotation, mirror)
                     val sIdx = sy * cw + sx
                     dst[dRowOffU + dx] = src[uOff + sIdx]
                     dst[dRowOffV + dx] = src[vOff + sIdx]
@@ -301,7 +515,7 @@ class H264HardwareEncoder(
         }
     }
 
-    private fun copyYuv(src: ImageProxy, dst: Image) {
+    private fun copyYuv(src: ImageProxy, dst: Image, grayscale: Boolean = false) {
         val srcPlanes = src.planes
         val dstPlanes = dst.planes
 
@@ -311,8 +525,13 @@ class H264HardwareEncoder(
         // U and V planes
         val uvW = src.width / 2
         val uvH = src.height / 2
-        copyPlane(srcPlanes[1], dstPlanes[1], uvW, uvH)
-        copyPlane(srcPlanes[2], dstPlanes[2], uvW, uvH)
+        if (grayscale) {
+            fillPlane(dstPlanes[1], uvW, uvH)
+            fillPlane(dstPlanes[2], uvW, uvH)
+        } else {
+            copyPlane(srcPlanes[1], dstPlanes[1], uvW, uvH)
+            copyPlane(srcPlanes[2], dstPlanes[2], uvW, uvH)
+        }
     }
 
     /**
@@ -397,18 +616,64 @@ class H264HardwareEncoder(
 
     /** Like [copyYuv] but copies source pixels in reversed column order to achieve a horizontal
      *  mirror. Uses the [getInputImage] path so codec stride/padding requirements are met. */
-    private fun mirroredCopyYuv(src: ImageProxy, dst: Image) {
+    private fun mirroredCopyYuv(src: ImageProxy, dst: Image, grayscale: Boolean = false) {
         val srcPlanes = src.planes
         val dstPlanes = dst.planes
         mirroredCopyPlane(srcPlanes[0], dstPlanes[0], src.width, src.height)
         val uvW = src.width / 2
         val uvH = src.height / 2
-        mirroredCopyPlane(srcPlanes[1], dstPlanes[1], uvW, uvH)
-        mirroredCopyPlane(srcPlanes[2], dstPlanes[2], uvW, uvH)
+        if (grayscale) {
+            fillPlane(dstPlanes[1], uvW, uvH)
+            fillPlane(dstPlanes[2], uvW, uvH)
+        } else {
+            mirroredCopyPlane(srcPlanes[1], dstPlanes[1], uvW, uvH)
+            mirroredCopyPlane(srcPlanes[2], dstPlanes[2], uvW, uvH)
+        }
     }
 
     private var planeRowBuf: ByteArray? = null
     private var planeDstRowBuf: ByteArray? = null
+    private var neutralRowBuf: ByteArray? = null
+
+    /**
+     * Write a neutral chroma value into every visible sample of a codec input [Image.Plane],
+     * honouring its rowStride/pixelStride. Interleaved sibling bytes are preserved so the U and V
+     * plane fills do not corrupt each other's layout.
+     */
+    private fun fillPlane(dst: Image.Plane, w: Int, h: Int) {
+        val buf = dst.buffer
+        val rowStride = dst.rowStride
+        val pixelStride = dst.pixelStride
+        val value = Grayscale.NEUTRAL_CHROMA.toByte()
+        if (pixelStride == 1) {
+            var row = neutralRowBuf
+            if (row == null || row.size < w) { row = ByteArray(w); neutralRowBuf = row }
+            java.util.Arrays.fill(row, 0, w, value)
+            for (r in 0 until h) {
+                val start = r * rowStride
+                val count = minOf(w, buf.limit() - start)
+                if (count <= 0) break
+                buf.position(start)
+                buf.put(row, 0, count)
+            }
+        } else {
+            var row = planeRowBuf
+            if (row == null || row.size < rowStride) { row = ByteArray(rowStride); planeRowBuf = row }
+            for (r in 0 until h) {
+                val start = r * rowStride
+                val count = minOf(rowStride, buf.limit() - start)
+                if (count <= 0) break
+                buf.position(start)
+                buf.get(row, 0, count)
+                for (c in 0 until w) {
+                    val idx = c * pixelStride
+                    if (idx < count) row[idx] = value
+                }
+                buf.position(start)
+                buf.put(row, 0, count)
+            }
+        }
+    }
 
     private fun copyPlane(
         src: ImageProxy.PlaneProxy,
@@ -587,7 +852,7 @@ class H264HardwareEncoder(
 
                             if (partialFlags == 0) partialPtsUs = info.presentationTimeUs
                             partialFlags = partialFlags or info.flags
-                            val isPartial = (info.flags and MediaCodec.BUFFER_FLAG_PARTIAL_FRAME) != 0
+                            val isPartial = (info.flags and BUFFER_FLAG_PARTIAL_FRAME) != 0
                             val accessUnit = accessUnitAssembler.append(data, isPartial)
                             if (accessUnit != null) {
                                 val flags = partialFlags
@@ -685,6 +950,13 @@ class H264HardwareEncoder(
     companion object {
         private const val TAG = "H264HardwareEncoder"
 
+        /**
+         * From the vendor partial-frame extension. The flag is only exposed as a `MediaCodec`
+         * field from API 26, but the inlined value is harmless on older versions (they never
+         * set it), so declare it locally instead of guarding the drain loop's hot path.
+         */
+        private const val BUFFER_FLAG_PARTIAL_FRAME = 8
+
         /** Cached AVC encoder capabilities, queried once. Makes sizing/bitrate device-agnostic. */
         data class Caps(val maxW: Int, val maxH: Int, val minBitrate: Int, val maxBitrate: Int)
 
@@ -710,12 +982,6 @@ class H264HardwareEncoder(
             Log.i(TAG, "AVC encoder caps ${c.maxW}x${c.maxH} bitrate ${c.minBitrate}..${c.maxBitrate}")
             return c
         }
-
-        /**
-         * Target ~0.2 bits/pixel/frame at 30fps (w*h*6) — enough to avoid visible H.264 macroblocking
-         * (the old w*h*3 ≈ 0.1 bpp looked "compressed" at 1440x1080). Clamped to the device's range.
-         */
-        fun bitrateFor(w: Int, h: Int): Int = clampBitrate(w.toLong() * h * 6)
 
         /** [bitsPerSecond] within the device encoder's supported range. */
         fun clampBitrate(bitsPerSecond: Long): Int {
